@@ -462,6 +462,51 @@ pub fn gather(registries: &[prometheus::Registry]) -> prometheus::Result<Bytes> 
     Ok(buffer.into_inner().freeze())
 }
 
+/// One S3 API request. A read's outcome is `cache` or `s3`, by where its bytes came from. A
+/// write's outcome is `ok`, `refused` (S3 answered with a client error, so nothing changed) or
+/// `uncertain` (no clear answer from S3).
+pub fn s3_request(operation: &str, outcome: &str) {
+    static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        register_int_counter_vec!(
+            "cachey_s3_requests_total",
+            "S3 API requests by operation and outcome",
+            &["operation", "outcome"]
+        )
+        .unwrap()
+    });
+
+    COUNTER.with_label_values(&[operation, outcome]).inc();
+}
+
+/// Time a read or a write waited for its object's lock.
+pub fn s3_lock_wait(lock: &str, waited: Duration) {
+    static HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
+        register_histogram_vec!(
+            "cachey_s3_lock_wait_seconds",
+            "Time S3 API requests waited for their object's lock",
+            &["lock"],
+            LATENCY_BUCKETS.to_vec()
+        )
+        .unwrap()
+    });
+
+    HISTOGRAM
+        .with_label_values(&[lock])
+        .observe(waited.as_secs_f64());
+}
+
+/// Rare events of the S3 API: `read_changed` (an object changed in S3 during a read from the
+/// cache, so the read failed) and `write_stopped_waiting` (a write stopped waiting for slow
+/// reads and went ahead).
+pub fn s3_event(event: &str) {
+    static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        register_int_counter_vec!("cachey_s3_events_total", "Rare S3 API events", &["event"])
+            .unwrap()
+    });
+
+    COUNTER.with_label_values(&[event]).inc();
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ReplicaCollectors, gather};

@@ -1,4 +1,4 @@
-use std::{ops::Range, time::Duration};
+use std::{ops::Range, sync::Arc, time::Duration};
 
 use aws_sdk_s3::{
     error::{ProvideErrorMetadata, SdkError},
@@ -8,7 +8,7 @@ use bytes::BytesMut;
 use http_content_range::ContentRange;
 use tokio::time::Instant;
 
-use super::{Backend, DownloadError, ObjectPiece, ReadRequest};
+use super::{Backend, DownloadError, ObjectHeaders, ObjectPiece, ReadRequest};
 use crate::{object_store::S3RequestConfig, service::MAX_OBJECT_SIZE, types::ReplicaName};
 
 impl Backend for aws_sdk_s3::Client {
@@ -129,6 +129,20 @@ pub(super) async fn read_response(
         mtime,
         data: data.freeze(),
         object_size,
+        headers: Arc::new(ObjectHeaders {
+            e_tag: output.e_tag,
+            content_type: output.content_type,
+            content_encoding: output.content_encoding,
+            content_disposition: output.content_disposition,
+            content_language: output.content_language,
+            cache_control: output.cache_control,
+            expires: output.expires_string,
+            version_id: output.version_id,
+            server_side_encryption: output
+                .server_side_encryption
+                .map(|encryption| encryption.as_str().to_owned()),
+            metadata: output.metadata.unwrap_or_default(),
+        }),
     })
 }
 

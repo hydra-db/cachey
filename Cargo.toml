@@ -9,6 +9,7 @@ description = "Read-through cache for object storage"
 
 [dependencies]
 async-stream = "0.3"
+async-trait = "0.1"
 aws-config = "1.14"
 aws-sdk-s3 = { version = "1.165", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 aws-smithy-runtime-api = "1.22"
@@ -34,6 +35,8 @@ mixtrics = { version = "0.2", features = ["prometheus_0_14"] }
 parking_lot = "0.13"
 prometheus = { version = "0.14", features = ["process"], default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+s3s = "=0.17.0"
+s3s-aws = "=0.17.0"
 serde = "1.0"
 thiserror = "2.0"
 tikv-jemallocator = { version = "0.7", optional = true, features = ["profiling", "unprefixed_malloc_on_supported_platforms"] }

@@ -1,4 +1,5 @@
 use std::{
+    env,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     time::Duration,
@@ -10,6 +11,7 @@ use axum_server::{
 };
 use bytesize::ByteSize;
 use clap::{ArgAction, Args as ArgGroup, Parser};
+use s3s::auth::SimpleAuth;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -19,6 +21,13 @@ use crate::{
 };
 
 const MAX_CONCURRENT_STREAMS: u32 = 1024;
+
+/// The key pair clients sign S3 requests with. Without it, Cachey serves no S3 API.
+const S3_ACCESS_KEY_ID: &str = "CACHEY_S3_ACCESS_KEY_ID";
+const S3_SECRET_ACCESS_KEY: &str = "CACHEY_S3_SECRET_ACCESS_KEY";
+/// How long reads skip the cache after a start and after a write S3 gave no clear answer to,
+/// so a write still in flight in S3 cannot leave an old copy in the cache.
+const S3_SETTLE: Duration = Duration::from_mins(1);
 
 #[derive(ArgGroup, Debug)]
 struct DiskCacheGroup {
@@ -118,7 +127,8 @@ pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre:
     let args = Args::parse();
 
     let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-    let s3 = RegisteredBackend::new(DEFAULT_BACKEND, aws_sdk_s3::Client::new(&aws_config));
+    let s3_client = aws_sdk_s3::Client::new(&aws_config);
+    let s3 = RegisteredBackend::new(DEFAULT_BACKEND, s3_client.clone());
     let service_config = ServiceConfig {
         backends: std::iter::once(s3).chain(backends).collect(),
         cache: CacheConfig {
@@ -186,7 +196,18 @@ pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre:
 
     let server_handle = axum_server::Handle::new();
     let service = CacheyService::new(service_config, server_handle.clone()).await?;
-    let app = service.into_router();
+    let app = match (env::var(S3_ACCESS_KEY_ID), env::var(S3_SECRET_ACCESS_KEY)) {
+        (Ok(access_key), Ok(secret_key)) => {
+            info!("serving the S3 API");
+            service.into_router_with_s3(
+                s3_client,
+                SimpleAuth::from_single(access_key, secret_key),
+                S3_SETTLE,
+            )
+        }
+        (Err(_), Err(_)) => service.into_router(),
+        _ => eyre::bail!("Set both {S3_ACCESS_KEY_ID} and {S3_SECRET_ACCESS_KEY}, or neither"),
+    };
 
     tokio::spawn(shutdown_signal(server_handle.clone()));
     let server = http_server(addr).handle(server_handle);

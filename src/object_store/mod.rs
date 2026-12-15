@@ -18,7 +18,8 @@ pub(crate) fn isolated_retry_partition() -> aws_sdk_s3::config::retry::RetryPart
 
 pub use config::{DownloadLimits, S3RequestConfig};
 pub use downloader::{
-    Backend, DownloadError, DownloadOutput, Downloader, Hedge, HedgePhase, ObjectPiece, ReadRequest,
+    Backend, DownloadError, DownloadOutput, Downloader, Hedge, HedgePhase, ObjectHeaders,
+    ObjectPiece, ReadRequest,
 };
 pub(crate) use downloader::{
     DownloadResources, DownloadScheduler, PreparedRead, ReadAttempt, resolve_replicas,

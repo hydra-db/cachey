@@ -342,6 +342,7 @@ impl Backend for SimulatedBackend {
             data: self.payload.slice(..response.body_bytes),
             object_size,
             mtime: 0,
+            headers: Arc::default(),
         })
     }
 }
