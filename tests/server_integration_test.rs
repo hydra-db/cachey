@@ -422,3 +422,110 @@ async fn test_fetch_endpoint_multi_page_trailers_past_eof() {
         .collect();
     assert_eq!(statuses, expected);
 }
+
+/// Until the proxy handles mutations, commit them directly to the test origin.
+/// Switch these two methods to the proxy when its write path lands. The origin
+/// checks keep a failed mutation from masquerading as stale cache data.
+mod coherence {
+    use bytes::Bytes;
+
+    use super::{PAGE_SIZE, TestContext, setup_test_server, upload_test_object};
+
+    const KEY: &str = "mutable";
+
+    impl TestContext {
+        async fn replace(&self, byte: u8, len: usize) {
+            let origin = &self.rustfs;
+            upload_test_object(
+                &origin.client,
+                &origin.bucket_name,
+                KEY,
+                Bytes::from(vec![byte; len]),
+            )
+            .await;
+        }
+
+        async fn delete(&self) {
+            let origin = &self.rustfs;
+            origin
+                .client
+                .delete_object()
+                .bucket(&origin.bucket_name)
+                .key(KEY)
+                .send()
+                .await
+                .expect("delete object");
+            let err = origin
+                .client
+                .head_object()
+                .bucket(&origin.bucket_name)
+                .key(KEY)
+                .send()
+                .await
+                .expect_err("object still exists");
+            assert_eq!(err.raw_response().unwrap().status().as_u16(), 404);
+        }
+
+        async fn read_range(&self, start: u64, end: u64) -> reqwest::Response {
+            reqwest::Client::new()
+                .get(format!(
+                    "{}/fetch/{}/{KEY}",
+                    self.server_url, self.rustfs.bucket_name
+                ))
+                .header("Range", format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .expect("range read")
+        }
+
+        async fn bytes_at(&self, start: u64, end: u64) -> Bytes {
+            let response = self.read_range(start, end).await;
+            assert_eq!(response.status(), 206);
+            response.bytes().await.expect("complete range")
+        }
+
+        async fn warm_first_page(&self, len: usize) {
+            self.replace(b'A', len).await;
+            assert_eq!(&self.bytes_at(0, 0).await[..], b"A");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinated overwrite"]
+    async fn same_size_overwrite_replaces_warm_bytes() {
+        let ctx = setup_test_server().await;
+        ctx.warm_first_page(2).await;
+        ctx.replace(b'B', 2).await;
+        assert_eq!(&ctx.bytes_at(0, 1).await[..], b"BB");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinated delete"]
+    async fn deleted_object_is_missing_even_on_a_warm_hit() {
+        let ctx = setup_test_server().await;
+        ctx.warm_first_page(2).await;
+        assert_eq!(&ctx.bytes_at(0, 1).await[..], b"AA");
+        ctx.delete().await;
+        assert_eq!(ctx.read_range(0, 1).await.status(), 404);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires generation changes across delete and recreate"]
+    async fn recreated_key_cannot_reuse_old_pages() {
+        let ctx = setup_test_server().await;
+        ctx.warm_first_page(2).await;
+        ctx.delete().await;
+        ctx.replace(b'C', 2).await;
+        assert_eq!(&ctx.bytes_at(0, 1).await[..], b"CC");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires coordinated invalidation of all ranges"]
+    async fn boundary_read_uses_one_version_after_overwrite() {
+        let ctx = setup_test_server().await;
+        let len = PAGE_SIZE as usize + 1;
+        ctx.warm_first_page(len).await;
+        ctx.replace(b'B', len).await;
+        assert_eq!(&ctx.bytes_at(PAGE_SIZE - 1, PAGE_SIZE).await[..], b"BB");
+    }
+}

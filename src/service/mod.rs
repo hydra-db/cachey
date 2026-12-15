@@ -1016,6 +1016,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_page_fanout_shares_one_download() {
+        let replica = ReplicaName::new("bucket").unwrap();
+        let object = ObjectKey::new("fanout").unwrap();
+        let data = Bytes::from((0..64).collect::<Vec<u8>>());
+        let (endpoint, count, server) =
+            spawn_mock_s3_server(&replica, &object, data.clone(), Duration::from_millis(50)).await;
+        let service = service(&endpoint, ByteSize::mib(16)).await;
+        let request = FetchRequest {
+            backend: None,
+            kind: ObjectKind::new("fanout").unwrap(),
+            object,
+            replicas: ReplicaList::from(replica),
+            byterange: 0..1,
+            object_size: None,
+            exact: false,
+            config: None,
+        };
+        let reads = (0..32).map(|i| {
+            service
+                .clone()
+                .get(
+                    FetchRequest {
+                        byterange: i..i + 2,
+                        ..request.clone()
+                    },
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>()
+        });
+        let results = futures::future::try_join_all(reads).await.expect("read");
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        for (i, chunks) in results.iter().enumerate() {
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].data, data.slice(i..i + 2));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn concurrent_reads_with_different_replica_orders_share_one_download() {
         let kind = ObjectKind::new("coalesced-reads").unwrap();
         let object = ObjectKey::new("object").unwrap();
