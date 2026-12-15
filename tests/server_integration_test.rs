@@ -1162,8 +1162,30 @@ mod s3_writes {
     }
 
     #[tokio::test]
-    async fn bucket_setup_is_refused() {
+    async fn bucket_reads_answer_as_s3_does_and_bucket_setup_is_refused() {
         let ctx = setup_test_server().await;
+        let buckets = |client: &aws_sdk_s3::Client| {
+            let client = client.clone();
+            async move {
+                let output = client.list_buckets().send().await.expect("list buckets");
+                let mut names = (output.buckets().iter())
+                    .filter_map(|b| b.name().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                names.sort();
+                names
+            }
+        };
+        assert_eq!(
+            buckets(&ctx.writer).await,
+            buckets(&ctx.rustfs.client).await
+        );
+        ctx.writer
+            .head_bucket()
+            .bucket(ctx.bucket())
+            .send()
+            .await
+            .expect("head bucket");
+
         let err = ctx
             .writer
             .create_bucket()

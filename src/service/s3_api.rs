@@ -1,10 +1,10 @@
 //! Cachey's S3 API. `GetObject` is served from the cache. Reads that only list or describe
-//! objects, and the multipart steps that change no object yet, go to S3 as they are. Every call
-//! that changes an object (`PutObject`, `DeleteObject`, `DeleteObjects`, `CopyObject` and
-//! `CompleteMultipartUpload`) is forwarded to S3 and then advances the generation of each object
-//! it names, unless S3 refused it with a client error, which changes nothing. A lock per object
-//! keeps a read from the cache and a write of the same object apart. Every other S3 operation is
-//! refused, so no other change reaches S3 through Cachey.
+//! buckets and objects, and the multipart steps that change no object yet, go to S3 as they are.
+//! Every call that changes an object (`PutObject`, `DeleteObject`, `DeleteObjects`, `CopyObject`
+//! and `CompleteMultipartUpload`) is forwarded to S3 and then advances the generation of each
+//! object it names, unless S3 refused it with a client error, which changes nothing. A lock per
+//! object keeps a read from the cache and a write of the same object apart. Every other S3
+//! operation is refused, so no other change reaches S3 through Cachey.
 
 use std::{
     num::NonZeroUsize,
@@ -26,11 +26,12 @@ use s3s::{
         CompleteMultipartUploadOutput, CopyObjectInput, CopyObjectOutput,
         CreateMultipartUploadInput, CreateMultipartUploadOutput, DeleteObjectInput,
         DeleteObjectOutput, DeleteObjectsInput, DeleteObjectsOutput, ETag, GetObjectInput,
-        GetObjectOutput, HeadObjectInput, HeadObjectOutput, ListMultipartUploadsInput,
-        ListMultipartUploadsOutput, ListObjectsInput, ListObjectsOutput, ListObjectsV2Input,
-        ListObjectsV2Output, ListPartsInput, ListPartsOutput, PutObjectInput, PutObjectOutput,
-        Range as ByteRange, ServerSideEncryption, StreamingBlob, Timestamp, UploadPartCopyInput,
-        UploadPartCopyOutput, UploadPartInput, UploadPartOutput,
+        GetObjectOutput, HeadBucketInput, HeadBucketOutput, HeadObjectInput, HeadObjectOutput,
+        ListBucketsInput, ListBucketsOutput, ListMultipartUploadsInput, ListMultipartUploadsOutput,
+        ListObjectsInput, ListObjectsOutput, ListObjectsV2Input, ListObjectsV2Output,
+        ListPartsInput, ListPartsOutput, PutObjectInput, PutObjectOutput, Range as ByteRange,
+        ServerSideEncryption, StreamingBlob, Timestamp, UploadPartCopyInput, UploadPartCopyOutput,
+        UploadPartInput, UploadPartOutput,
     },
     s3_error,
     service::S3ServiceBuilder,
@@ -268,6 +269,22 @@ impl S3 for S3Api {
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         metrics::s3_request("HeadObject", "s3");
         self.proxy.head_object(req).await
+    }
+
+    async fn list_buckets(
+        &self,
+        req: S3Request<ListBucketsInput>,
+    ) -> S3Result<S3Response<ListBucketsOutput>> {
+        metrics::s3_request("ListBuckets", "s3");
+        self.proxy.list_buckets(req).await
+    }
+
+    async fn head_bucket(
+        &self,
+        req: S3Request<HeadBucketInput>,
+    ) -> S3Result<S3Response<HeadBucketOutput>> {
+        metrics::s3_request("HeadBucket", "s3");
+        self.proxy.head_bucket(req).await
     }
 
     async fn list_objects_v2(
