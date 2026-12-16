@@ -22,7 +22,8 @@ use crate::{
 
 const MAX_CONCURRENT_STREAMS: u32 = 1024;
 
-/// The key pair clients sign S3 requests with. Without it, Cachey serves no S3 API.
+/// The key pair clients sign S3 requests with. Without it, Cachey serves no S3 API; with it,
+/// Cachey serves no `/fetch`.
 const S3_ACCESS_KEY_ID: &str = "CACHEY_S3_ACCESS_KEY_ID";
 const S3_SECRET_ACCESS_KEY: &str = "CACHEY_S3_SECRET_ACCESS_KEY";
 /// How long reads skip the cache after a start and after a write S3 gave no clear answer to,

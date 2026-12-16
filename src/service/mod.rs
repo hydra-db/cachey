@@ -416,7 +416,8 @@ impl CacheyService {
         }
     }
 
-    pub fn into_router(self) -> axum::Router {
+    /// Cachey's own pages: metrics, stats and heap profiles.
+    fn admin_routes() -> axum::Router<Self> {
         axum::Router::new()
             .route("/metrics", axum::routing::get(routes::metrics))
             .route("/stats", axum::routing::get(routes::stats))
@@ -428,6 +429,10 @@ impl CacheyService {
                 "/debug/pprof/allocs/flamegraph",
                 axum::routing::get(routes::heap_flamegraph),
             )
+    }
+
+    pub fn into_router(self) -> axum::Router {
+        Self::admin_routes()
             .route(
                 "/fetch/{kind}/{*object}",
                 axum::routing::get(routes::fetch).head(routes::fetch),
@@ -435,10 +440,14 @@ impl CacheyService {
             .with_state(self)
     }
 
-    /// Like `into_router`, and also serves S3 to clients that sign with `auth`'s key: `GetObject`
+    /// Serves Cachey's own pages, and S3 to clients that sign with `auth`'s key: `GetObject`
     /// from the cache, and the calls that list objects, write them or upload them in parts through
     /// `s3`. For `settle` after the start, and after a write S3 gave no clear answer to, reads skip
     /// the cache: S3 may still be applying a write Cachey stopped waiting for.
+    ///
+    /// `/fetch` is not served here. It takes no key and does not skip the cache after such a
+    /// write, so a caller could fill the cache that `GetObject` reads with stale bytes or with
+    /// another bucket's bytes.
     pub fn into_router_with_s3(
         self,
         s3: aws_sdk_s3::Client,
@@ -446,7 +455,7 @@ impl CacheyService {
         settle: Duration,
     ) -> axum::Router {
         let api = s3_api::S3Api::new(self.clone(), s3, settle);
-        s3_api::add_to(self.into_router(), api, auth)
+        s3_api::add_to(Self::admin_routes().with_state(self), api, auth)
     }
 }
 

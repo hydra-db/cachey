@@ -21,7 +21,17 @@ struct TestContext {
     writer: aws_sdk_s3::Client,
 }
 
+/// A server that serves the S3 API, and with it no `/fetch`.
 async fn setup_test_server() -> TestContext {
+    start_server(true).await
+}
+
+/// A server without the S3 API, which serves `/fetch`.
+async fn setup_fetch_test_server() -> TestContext {
+    start_server(false).await
+}
+
+async fn start_server(s3_api: bool) -> TestContext {
     let rustfs = common::setup_rustfs().await;
     let service_config = ServiceConfig {
         backends: vec![RegisteredBackend::new("s3", rustfs.client.clone())],
@@ -38,11 +48,15 @@ async fn setup_test_server() -> TestContext {
         .await
         .expect("Failed to create cache service");
 
-    let app = cachey.into_router_with_s3(
-        rustfs.client.clone(),
-        SimpleAuth::from_single(WRITE_KEY, WRITE_KEY),
-        std::time::Duration::ZERO,
-    );
+    let app = if s3_api {
+        cachey.into_router_with_s3(
+            rustfs.client.clone(),
+            SimpleAuth::from_single(WRITE_KEY, WRITE_KEY),
+            std::time::Duration::ZERO,
+        )
+    } else {
+        cachey.into_router()
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -64,9 +78,56 @@ async fn setup_test_server() -> TestContext {
     }
 }
 
+/// Beside the S3 API, `/fetch` is not served: an unsigned request for an object's bytes is
+/// refused, and cannot fill the cache `GetObject` reads, even naming another bucket as replica.
+#[tokio::test]
+async fn fetch_is_not_served_beside_the_s3_api() {
+    let ctx = setup_test_server().await;
+    let data = Bytes::from_static(b"bytes only a signed read may put in the cache");
+    let key = "fetch-closed";
+    upload_test_object(
+        &ctx.rustfs.client,
+        &ctx.rustfs.bucket_name,
+        key,
+        data.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/fetch/{}/{key}", ctx.server_url, ctx.rustfs.bucket_name);
+    for replica in [None, Some("another-bucket")] {
+        let mut get = client.get(&url).header("Range", "bytes=0-9");
+        if let Some(replica) = replica {
+            get = get.header("C0-Replica", replica);
+        }
+        let response = get.send().await.unwrap();
+        assert_eq!(response.status(), 403, "replica: {replica:?}");
+        let body = response.bytes().await.unwrap();
+        assert!(!body.starts_with(&data[..10]), "replica: {replica:?}");
+
+        let head = client
+            .head(&url)
+            .header("Range", "bytes=0-9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), 403);
+    }
+
+    let got = ctx
+        .writer
+        .get_object()
+        .bucket(&ctx.rustfs.bucket_name)
+        .key(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.body.collect().await.unwrap().into_bytes(), data);
+}
+
 #[tokio::test]
 async fn test_fetch_endpoint_head_request() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
 
     let mut test_data = BytesMut::zeroed(PAGE_SIZE as usize + 500);
     test_data.fill(42u8);
@@ -104,7 +165,7 @@ async fn test_fetch_endpoint_head_request() {
 
 #[tokio::test]
 async fn test_fetch_endpoint_missing_range_header() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
 
     let client = reqwest::Client::new();
     let response = client
@@ -120,7 +181,7 @@ async fn test_fetch_endpoint_missing_range_header() {
 
 #[tokio::test]
 async fn test_fetch_endpoint_invalid_range() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
 
     let client = reqwest::Client::new();
     let response = client
@@ -135,7 +196,7 @@ async fn test_fetch_endpoint_invalid_range() {
 
 #[tokio::test]
 async fn test_fetch_endpoint_not_found() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
 
     let client = reqwest::Client::new();
     let response = client
@@ -154,7 +215,7 @@ async fn test_fetch_endpoint_not_found() {
 /// An exact read caches its range apart from the page holding it.
 #[tokio::test]
 async fn exact_reads_are_cached_apart_from_pages() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
     let data = Bytes::from_static(b"0123456789abcdefghijklmnopqrstuvwxyz");
     let key = "exact-object";
     upload_test_object(
@@ -184,7 +245,7 @@ async fn exact_reads_are_cached_apart_from_pages() {
 
 #[tokio::test]
 async fn cached_object_serves_ranges_after_backend_deletion() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
     let data = Bytes::from_static(b"0123456789abcdefghijklmnopqrstuvwxyz");
     let key = "cached-object";
     upload_test_object(
@@ -253,7 +314,7 @@ async fn cached_object_serves_ranges_after_backend_deletion() {
 
 #[tokio::test]
 async fn test_fetch_endpoint_range_ending_at_page_boundary() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
 
     let mut test_data = BytesMut::zeroed(PAGE_SIZE as usize);
     for (i, byte) in test_data.iter_mut().enumerate() {
@@ -291,7 +352,7 @@ async fn test_fetch_endpoint_range_ending_at_page_boundary() {
 
 #[tokio::test]
 async fn test_small_object_range_start_beyond_end_returns_416() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
 
     let test_data = Bytes::from(vec![42u8; 100 * 1024]);
     let object_key = "small-object-range-beyond-end.bin";
@@ -321,7 +382,7 @@ async fn test_small_object_range_start_beyond_end_returns_416() {
 
 #[tokio::test]
 async fn test_fetch_endpoint_multi_page_range() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
     let data = Bytes::from(
         (0..3 * PAGE_SIZE)
             .map(|index| (index % 251) as u8)
@@ -357,7 +418,7 @@ async fn test_fetch_endpoint_multi_page_range() {
 
 #[tokio::test]
 async fn test_fetch_endpoint_multi_page_trailers_past_eof() {
-    let ctx = setup_test_server().await;
+    let ctx = setup_fetch_test_server().await;
 
     let object_size = 2 * PAGE_SIZE as usize + 123;
     let mut test_data = BytesMut::zeroed(object_size);
@@ -479,22 +540,29 @@ mod coherence {
             assert_eq!(err.raw_response().unwrap().status().as_u16(), 404);
         }
 
-        async fn read_range(&self, start: u64, end: u64) -> reqwest::Response {
-            reqwest::Client::new()
-                .get(format!(
-                    "{}/fetch/{}/{KEY}",
-                    self.server_url, self.rustfs.bucket_name
-                ))
-                .header("Range", format!("bytes={start}-{end}"))
+        /// Reads bytes `start..=end` with a signed `GetObject`, or returns S3's status code.
+        async fn read_range(&self, start: u64, end: u64) -> Result<Bytes, u16> {
+            match self
+                .writer
+                .get_object()
+                .bucket(&self.rustfs.bucket_name)
+                .key(KEY)
+                .range(format!("bytes={start}-{end}"))
                 .send()
                 .await
-                .expect("range read")
+            {
+                Ok(output) => Ok(output
+                    .body
+                    .collect()
+                    .await
+                    .expect("complete range")
+                    .into_bytes()),
+                Err(err) => Err(err.raw_response().expect("an S3 answer").status().as_u16()),
+            }
         }
 
         async fn bytes_at(&self, start: u64, end: u64) -> Bytes {
-            let response = self.read_range(start, end).await;
-            assert_eq!(response.status(), 206);
-            response.bytes().await.expect("complete range")
+            self.read_range(start, end).await.expect("range read")
         }
 
         async fn warm_first_page(&self, len: usize) {
@@ -517,7 +585,7 @@ mod coherence {
         ctx.warm_first_page(2).await;
         assert_eq!(&ctx.bytes_at(0, 1).await[..], b"AA");
         ctx.delete().await;
-        assert_eq!(ctx.read_range(0, 1).await.status(), 404);
+        assert_eq!(ctx.read_range(0, 1).await, Err(404));
     }
 
     #[tokio::test]
