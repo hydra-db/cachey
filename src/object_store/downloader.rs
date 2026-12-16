@@ -1,4 +1,4 @@
-use std::{ops::Range, pin::pin, sync::Arc, time::Duration};
+use std::{collections::HashMap, ops::Range, pin::pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -260,6 +260,23 @@ pub struct ObjectPiece {
     /// keep a much larger allocation alive for the lifetime of the entry.
     pub data: Bytes,
     pub object_size: u64,
+    pub headers: Arc<ObjectHeaders>,
+}
+
+/// What S3 said about the object besides its bytes, size and modification time, so a read
+/// served from the cache answers with the headers S3 would. Other backends leave it empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectHeaders {
+    pub e_tag: Option<String>,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub content_disposition: Option<String>,
+    pub content_language: Option<String>,
+    pub cache_control: Option<String>,
+    pub expires: Option<String>,
+    pub version_id: Option<String>,
+    pub server_side_encryption: Option<String>,
+    pub metadata: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1189,6 +1206,7 @@ mod tests {
                     data: Bytes::from_static(b"data"),
                     object_size: 4,
                     mtime: 0,
+                    headers: Arc::default(),
                 })
             }
         }

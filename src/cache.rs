@@ -1,8 +1,12 @@
 use std::{
+    collections::HashMap,
     io::Read,
     ops::Range,
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use bytes::{Bytes, BytesMut};
@@ -15,13 +19,15 @@ use foyer::{
 use mixtrics::registry::prometheus_0_14::PrometheusMetricsRegistry;
 
 use crate::{
+    object_store::ObjectHeaders,
     service::{MAX_OBJECT_SIZE, PAGE_SIZE},
     types::{ObjectKey, ObjectKind, ReplicaName},
 };
 
 /// A full page in foyer's write buffer and disk blocks: the page plus key, value header and
-/// foyer's entry framing (under 1.3 KiB), aligned up to 4 KiB.
-const DISK_PAGE_ENTRY_BYTES: usize = PAGE_SIZE as usize + 4 * 1024;
+/// foyer's entry framing (under 1.3 KiB), and S3's headers for the object (user metadata is at
+/// most 2 KiB), aligned up to 4 KiB.
+const DISK_PAGE_ENTRY_BYTES: usize = PAGE_SIZE as usize + 8 * 1024;
 
 /// Full pages that can wait for a disk write while the previous one is in progress. foyer drops
 /// evicted entries that do not fit.
@@ -79,7 +85,10 @@ pub async fn build_cache(config: CacheConfig) -> foyer::Result<HybridCache<Cache
                 .enable_all()
                 .build()?
                 .into(),
-        );
+        )
+        // Generations restart at 0, so pages recovered from disk could belong to an object
+        // that was overwritten or deleted before the restart.
+        .with_recover_mode(foyer::RecoverMode::None);
 
     if let Some(disk_config) = config.disk_cache {
         // TODO: throttling knobs?
@@ -137,10 +146,12 @@ pub struct CacheKey {
     pub object: ObjectKey,
     /// The requested byte range; the entry's data stops early at the object's end.
     pub range: Range<u64>,
+    /// The object's generation when the read started; see `Generations`.
+    pub generation: u64,
 }
 
 impl CacheKey {
-    const VERSION: u8 = 4;
+    const VERSION: u8 = 5;
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -204,6 +215,7 @@ impl CacheKeyHeader {
 /// - object kind
 /// - object key
 /// - range start and end
+/// - generation
 impl foyer::Code for CacheKey {
     fn encode(&self, writer: &mut impl std::io::Write) -> foyer::Result<()> {
         let flag = CacheKeyHeader::new(Self::VERSION, self.kind.len(), self.object.len())
@@ -214,6 +226,7 @@ impl foyer::Code for CacheKey {
         writer.write_all(self.object.as_bytes())?;
         writer.write_all(&self.range.start.to_be_bytes())?;
         writer.write_all(&self.range.end.to_be_bytes())?;
+        writer.write_all(&self.generation.to_be_bytes())?;
         Ok(())
     }
 
@@ -261,22 +274,24 @@ impl foyer::Code for CacheKey {
                 .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?
         };
 
-        let mut offset = || -> std::io::Result<u64> {
+        let mut next_u64 = || -> std::io::Result<u64> {
             let mut buf = [0u8; size_of::<u64>()];
             reader.read_exact(&mut buf)?;
             Ok(u64::from_be_bytes(buf))
         };
-        let range = offset()?..offset()?;
+        let range = next_u64()?..next_u64()?;
+        let generation = next_u64()?;
 
         Ok(Self {
             kind,
             object,
             range,
+            generation,
         })
     }
 
     fn estimated_size(&self) -> usize {
-        size_of::<CacheKeyHeader>() + self.kind.len() + self.object.len() + 2 * size_of::<u64>()
+        size_of::<CacheKeyHeader>() + self.kind.len() + self.object.len() + 3 * size_of::<u64>()
     }
 }
 
@@ -287,6 +302,7 @@ pub struct CacheValue {
     pub data: Bytes,
     pub object_size: u64,
     pub cached_at: u32,
+    pub headers: Arc<ObjectHeaders>,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -378,6 +394,7 @@ impl CacheValueHeader {
 /// - header
 /// - replica
 /// - data
+/// - headers, as `write_headers` describes
 impl foyer::Code for CacheValue {
     fn encode(&self, writer: &mut impl std::io::Write) -> foyer::Result<()> {
         let flag = CacheValueHeader::new(
@@ -391,6 +408,7 @@ impl foyer::Code for CacheValue {
         writer.write_all(&flag.to_bytes())?;
         writer.write_all(self.replica.as_bytes())?;
         writer.write_all(&self.data)?;
+        write_headers(writer, &self.headers)?;
         Ok(())
     }
 
@@ -434,26 +452,136 @@ impl foyer::Code for CacheValue {
             Bytes::from(buf)
         };
 
+        let headers = read_headers(reader)?;
+
         Ok(Self {
             replica,
             object_size: header.object_size(),
             mtime: header.mtime(),
             data,
             cached_at: header.cached_at(),
+            headers: Arc::new(headers),
         })
     }
 
     fn estimated_size(&self) -> usize {
-        size_of::<CacheValueHeader>() + self.replica.len() + self.data.len()
+        size_of::<CacheValueHeader>()
+            + self.replica.len()
+            + self.data.len()
+            + headers_len(&self.headers)
     }
+}
+
+/// Marks an absent header where a length would be.
+const ABSENT: u16 = u16::MAX;
+
+fn optional_headers(headers: &ObjectHeaders) -> [&Option<String>; 9] {
+    [
+        &headers.e_tag,
+        &headers.content_type,
+        &headers.content_encoding,
+        &headers.content_disposition,
+        &headers.content_language,
+        &headers.cache_control,
+        &headers.expires,
+        &headers.version_id,
+        &headers.server_side_encryption,
+    ]
+}
+
+fn headers_len(headers: &ObjectHeaders) -> usize {
+    let optional: usize = optional_headers(headers)
+        .iter()
+        .map(|value| 2 + value.as_ref().map_or(0, String::len))
+        .sum();
+    let metadata: usize = headers
+        .metadata
+        .iter()
+        .map(|(key, value)| 4 + key.len() + value.len())
+        .sum();
+    optional + 2 + metadata
+}
+
+/// Format:
+/// - each optional header in `optional_headers` order: 2-byte length, or `ABSENT`, then bytes
+/// - 2-byte metadata entry count, then each key and value as 2-byte length and bytes
+fn write_headers(writer: &mut impl std::io::Write, headers: &ObjectHeaders) -> std::io::Result<()> {
+    for value in optional_headers(headers) {
+        match value {
+            Some(value) => write_str(writer, value)?,
+            None => writer.write_all(&ABSENT.to_be_bytes())?,
+        }
+    }
+    let count = u16::try_from(headers.metadata.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Too much metadata"))?;
+    writer.write_all(&count.to_be_bytes())?;
+    for (key, value) in &headers.metadata {
+        write_str(writer, key)?;
+        write_str(writer, value)?;
+    }
+    Ok(())
+}
+
+fn write_str(writer: &mut impl std::io::Write, value: &str) -> std::io::Result<()> {
+    let len = u16::try_from(value.len())
+        .ok()
+        .filter(|&len| len != ABSENT)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "Header too long"))?;
+    writer.write_all(&len.to_be_bytes())?;
+    writer.write_all(value.as_bytes())
+}
+
+fn read_headers(reader: &mut impl Read) -> std::io::Result<ObjectHeaders> {
+    let mut optional = || match read_u16(reader)? {
+        ABSENT => Ok(None),
+        len => read_string(reader, len).map(Some),
+    };
+    // In `optional_headers` order.
+    let mut headers = ObjectHeaders {
+        e_tag: optional()?,
+        content_type: optional()?,
+        content_encoding: optional()?,
+        content_disposition: optional()?,
+        content_language: optional()?,
+        cache_control: optional()?,
+        expires: optional()?,
+        version_id: optional()?,
+        server_side_encryption: optional()?,
+        metadata: HashMap::new(),
+    };
+    for _ in 0..read_u16(reader)? {
+        let key_len = read_u16(reader)?;
+        let key = read_string(reader, key_len)?;
+        let value_len = read_u16(reader)?;
+        headers
+            .metadata
+            .insert(key, read_string(reader, value_len)?);
+    }
+    Ok(headers)
+}
+
+fn read_u16(reader: &mut impl Read) -> std::io::Result<u16> {
+    let mut buf = [0; 2];
+    reader.read_exact(&mut buf)?;
+    Ok(u16::from_be_bytes(buf))
+}
+
+fn read_string(reader: &mut impl Read, len: u16) -> std::io::Result<String> {
+    let mut buf = vec![0; len.into()];
+    reader.read_exact(&mut buf)?;
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in header")
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{path::Path, sync::Arc};
+
     use bytes::Bytes;
     use bytesize::ByteSize;
     use foyer::{Code, HybridCache};
-    use proptest::{arbitrary::any, collection, prop_assert_eq, proptest};
+    use proptest::{arbitrary::any, collection, option, prop_assert_eq, proptest};
     use tempfile::TempDir;
 
     use super::{
@@ -461,18 +589,44 @@ mod tests {
         DISK_WRITE_BUFFER_PAGES, DiskCacheConfig, DiskCacheKind, build_cache,
     };
     use crate::{
+        object_store::ObjectHeaders,
         service::PAGE_SIZE,
         types::{ObjectKey, ObjectKind, ReplicaName},
     };
+
+    /// Headers as large as an S3 object's usually get: 2 KiB of user metadata, S3's limit.
+    fn full_headers() -> ObjectHeaders {
+        let header = |len| Some("h".repeat(len));
+        ObjectHeaders {
+            e_tag: Some(format!("\"{}-10000\"", "e".repeat(32))),
+            content_type: header(128),
+            content_encoding: header(32),
+            content_disposition: header(256),
+            content_language: header(32),
+            cache_control: header(64),
+            expires: header(29),
+            version_id: header(32),
+            server_side_encryption: header(7),
+            metadata: [("m".to_owned(), "v".repeat(2047))].into(),
+        }
+    }
 
     async fn disk_backed_cache(
         metrics_registry: Option<prometheus::Registry>,
     ) -> (TempDir, HybridCache<CacheKey, CacheValue>) {
         let disk_dir = tempfile::tempdir().unwrap();
-        let cache = build_cache(CacheConfig {
+        let cache = open_disk_cache(disk_dir.path(), metrics_registry).await;
+        (disk_dir, cache)
+    }
+
+    async fn open_disk_cache(
+        path: &Path,
+        metrics_registry: Option<prometheus::Registry>,
+    ) -> HybridCache<CacheKey, CacheValue> {
+        build_cache(CacheConfig {
             memory_size: ByteSize::gib(1),
             disk_cache: Some(DiskCacheConfig {
-                path: disk_dir.path().to_owned(),
+                path: path.to_owned(),
                 kind: DiskCacheKind::FileSystem,
                 capacity: Some(ByteSize::mib(512)),
                 iouring: false,
@@ -480,8 +634,7 @@ mod tests {
             metrics_registry,
         })
         .await
-        .unwrap();
-        (disk_dir, cache)
+        .unwrap()
     }
 
     /// Full pages with the longest names, so each entry carries the most framing.
@@ -493,6 +646,7 @@ mod tests {
                     kind: ObjectKind::new("k".repeat(64)).unwrap(),
                     object: ObjectKey::new("o".repeat(1024)).unwrap(),
                     range: page_id * PAGE_SIZE..(page_id + 1) * PAGE_SIZE,
+                    generation: u64::MAX,
                 };
                 let value = CacheValue {
                     replica: ReplicaName::new("b".repeat(64)).unwrap(),
@@ -500,6 +654,7 @@ mod tests {
                     data: Bytes::from(vec![page_id as u8; PAGE_SIZE as usize]),
                     object_size: count * PAGE_SIZE,
                     cached_at: 1_700_000_000,
+                    headers: Arc::new(full_headers()),
                 };
                 (key, value)
             })
@@ -532,6 +687,19 @@ mod tests {
     async fn full_pages_evicted_together_reach_disk() {
         let (_disk_dir, cache) = disk_backed_cache(None).await;
         assert_evicted_together_reach_disk(&cache, &full_pages(DISK_WRITE_BUFFER_PAGES)).await;
+    }
+
+    #[tokio::test]
+    async fn reopened_disk_cache_starts_empty() {
+        let (disk_dir, cache) = disk_backed_cache(None).await;
+        let pages = full_pages(DISK_WRITE_BUFFER_PAGES);
+        assert_evicted_together_reach_disk(&cache, &pages).await;
+        cache.close().await.unwrap();
+
+        let reopened = open_disk_cache(disk_dir.path(), None).await;
+        for (key, _) in &pages {
+            assert!(reopened.get(key).await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]
@@ -606,6 +774,7 @@ mod tests {
             kind: ObjectKind::new("b".repeat(64)).unwrap(),
             object: ObjectKey::new("c".repeat(1024)).unwrap(),
             range: u64::MAX - 1..u64::MAX,
+            generation: u64::MAX,
         };
 
         let mut encoded_key = Vec::new();
@@ -621,6 +790,7 @@ mod tests {
             object_size: 9_876_543_210,
             data: bytes::Bytes::from(vec![1, 2, 3, 4, 5]),
             cached_at: 1_700_000_000,
+            headers: Arc::new(full_headers()),
         };
 
         let mut encoded_value = Vec::new();
@@ -668,12 +838,14 @@ mod tests {
             kind in "[a-z0-9.-]{1,64}",
             object in "[a-zA-Z0-9/_.-]{1,1024}",
             start in any::<u64>(),
-            end in any::<u64>()
+            end in any::<u64>(),
+            generation in any::<u64>()
         ) {
             let key = CacheKey {
                 kind: ObjectKind::new(kind).unwrap(),
                 object: ObjectKey::new(object).unwrap(),
                 range: start..end,
+                generation,
             };
 
             let mut encoded = Vec::new();
@@ -692,14 +864,39 @@ mod tests {
             mtime in 0u32..=u32::MAX,
             object_size in 0u64..(1u64 << 40),
             data in collection::vec(0u8..=255, 0..1000),
-            cached_at in 0u32..=u32::MAX
+            cached_at in 0u32..=u32::MAX,
+            optional in collection::vec(option::of(".{0,40}"), 9),
+            metadata in collection::hash_map("[a-z-]{1,16}", ".{0,40}", 0..4)
         ) {
+            let [
+                e_tag,
+                content_type,
+                content_encoding,
+                content_disposition,
+                content_language,
+                cache_control,
+                expires,
+                version_id,
+                server_side_encryption,
+            ] = optional.try_into().unwrap();
             let value = CacheValue {
                 replica: ReplicaName::new(replica_name).unwrap(),
                 mtime,
                 object_size,
                 data: bytes::Bytes::from(data),
                 cached_at,
+                headers: Arc::new(ObjectHeaders {
+                    e_tag,
+                    content_type,
+                    content_encoding,
+                    content_disposition,
+                    content_language,
+                    cache_control,
+                    expires,
+                    version_id,
+                    server_side_encryption,
+                    metadata,
+                }),
             };
 
             let mut encoded = Vec::new();

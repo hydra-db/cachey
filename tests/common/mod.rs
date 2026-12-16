@@ -33,18 +33,7 @@ pub async fn setup_rustfs() -> RustfsTestContext {
         .await
         .expect("Failed to get host port");
 
-    let endpoint = format!("http://127.0.0.1:{host_port}");
-    let creds = Credentials::new("rustfsadmin", "rustfsadmin", None, None, "test");
-
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .credentials_provider(creds)
-        .endpoint_url(&endpoint)
-        .force_path_style(true)
-        .region(aws_sdk_s3::config::Region::new("us-east-1"))
-        .build();
-
-    let client = aws_sdk_s3::Client::from_conf(config);
+    let client = s3_client(&format!("http://127.0.0.1:{host_port}"), "rustfsadmin");
 
     let bucket_name = "test-bucket";
     client
@@ -59,6 +48,18 @@ pub async fn setup_rustfs() -> RustfsTestContext {
         client,
         bucket_name: bucket_name.to_string(),
     }
+}
+
+/// A client for `endpoint` that signs with `key` as both its access key and secret.
+pub fn s3_client(endpoint: &str, key: &str) -> aws_sdk_s3::Client {
+    let config = aws_sdk_s3::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .credentials_provider(Credentials::new(key, key, None, None, "test"))
+        .endpoint_url(endpoint)
+        .force_path_style(true)
+        .region(aws_sdk_s3::config::Region::new("us-east-1"))
+        .build();
+    aws_sdk_s3::Client::from_conf(config)
 }
 
 pub async fn upload_test_object(client: &aws_sdk_s3::Client, bucket: &str, key: &str, data: Bytes) {

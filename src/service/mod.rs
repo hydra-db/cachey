@@ -18,16 +18,22 @@ use parking_lot::Mutex;
 mod backend;
 use backend::ErasedBackend;
 pub use backend::RegisteredBackend;
+mod generations;
+use generations::Generations;
 mod metrics;
 mod throughput;
 pub use metrics::EntryRequestType;
 pub use throughput::SlidingThroughput;
+mod locks;
 mod routes;
+mod s3_api;
+mod uncertain;
 
 use crate::{
     cache::{CacheConfig, CacheKey, CacheValue, build_cache},
     object_store::{
-        DownloadError, DownloadLimits, DownloadResources, DownloadScheduler, PreparedRead,
+        DownloadError, DownloadLimits, DownloadResources, DownloadScheduler, ObjectHeaders,
+        PreparedRead,
     },
     types::{ObjectKey, ObjectKind, PageId, ReplicaList, ReplicaName},
 };
@@ -91,6 +97,7 @@ pub struct Chunk {
     pub range: Range<u64>,
     pub object_size: u64,
     pub cached_at: Option<NonZeroU32>,
+    pub headers: Arc<ObjectHeaders>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -157,6 +164,7 @@ impl Backends {
 #[derive(Clone)]
 pub struct CacheyService {
     cache: foyer::HybridCache<CacheKey, CacheValue>,
+    generations: Arc<Generations>,
     backends: Arc<Backends>,
     ingress_throughput: Arc<Mutex<SlidingThroughput>>,
     egress_throughput: Arc<Mutex<SlidingThroughput>>,
@@ -255,10 +263,17 @@ impl FetchPlan {
         }
 
         let start = byterange.start;
+        // Generations only rise, so a write to any of the replicas changes the sum.
+        let generation = request
+            .replicas
+            .iter()
+            .map(|bucket| service.generations.get(bucket, &request.object))
+            .sum();
         let executor = EntryGetExecutor {
             client: client.clone(),
             read,
             request,
+            generation,
         };
         if executor.request.exact {
             metrics::fetch_request_entries(&executor.request.kind, 1);
@@ -329,6 +344,7 @@ impl CacheyService {
         let cache = build_cache(config.cache).await?;
         Ok(Self {
             cache,
+            generations: Arc::default(),
             backends: Arc::new(backends),
             ingress_throughput,
             egress_throughput,
@@ -400,7 +416,8 @@ impl CacheyService {
         }
     }
 
-    pub fn into_router(self) -> axum::Router {
+    /// Cachey's own pages: metrics, stats and heap profiles.
+    fn admin_routes() -> axum::Router<Self> {
         axum::Router::new()
             .route("/metrics", axum::routing::get(routes::metrics))
             .route("/stats", axum::routing::get(routes::stats))
@@ -412,11 +429,33 @@ impl CacheyService {
                 "/debug/pprof/allocs/flamegraph",
                 axum::routing::get(routes::heap_flamegraph),
             )
+    }
+
+    pub fn into_router(self) -> axum::Router {
+        Self::admin_routes()
             .route(
                 "/fetch/{kind}/{*object}",
                 axum::routing::get(routes::fetch).head(routes::fetch),
             )
             .with_state(self)
+    }
+
+    /// Serves Cachey's own pages, and S3 to clients that sign with `auth`'s key: `GetObject`
+    /// from the cache, and the calls that list objects, write them or upload them in parts through
+    /// `s3`. For `settle` after the start, and after a write S3 gave no clear answer to, reads skip
+    /// the cache: S3 may still be applying a write Cachey stopped waiting for.
+    ///
+    /// `/fetch` is not served here. It takes no key and does not skip the cache after such a
+    /// write, so a caller could fill the cache that `GetObject` reads with stale bytes or with
+    /// another bucket's bytes.
+    pub fn into_router_with_s3(
+        self,
+        s3: aws_sdk_s3::Client,
+        auth: s3s::auth::SimpleAuth,
+        settle: Duration,
+    ) -> axum::Router {
+        let api = s3_api::S3Api::new(self.clone(), s3, settle);
+        s3_api::add_to(Self::admin_routes().with_state(self), api, auth)
     }
 }
 
@@ -442,6 +481,7 @@ fn chunk_from_entry(
         range,
         object_size: value.object_size,
         cached_at: NonZeroU32::new(value.cached_at),
+        headers: value.headers,
     })
 }
 
@@ -449,6 +489,7 @@ struct EntryGetExecutor {
     read: Box<dyn PreparedRead>,
     client: Arc<BackendClient>,
     request: FetchRequest,
+    generation: u64,
 }
 
 impl EntryGetExecutor {
@@ -457,6 +498,7 @@ impl EntryGetExecutor {
             client,
             request,
             read,
+            ..
         } = self;
         metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Download);
 
@@ -493,6 +535,7 @@ impl EntryGetExecutor {
             data: out.piece.data,
             object_size: out.piece.object_size,
             cached_at: now(),
+            headers: out.piece.headers,
         })
     }
 
@@ -501,6 +544,7 @@ impl EntryGetExecutor {
             kind: self.request.kind.clone(),
             object: self.request.object.clone(),
             range,
+            generation: self.generation,
         }
     }
 
@@ -583,7 +627,7 @@ mod tests {
         num::NonZeroUsize,
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -598,16 +642,17 @@ mod tests {
     };
     use bytes::Bytes;
     use bytesize::ByteSize;
-    use futures::TryStreamExt;
+    use futures::{Stream, StreamExt as _, TryStreamExt};
 
     use super::{
-        CacheyService, FetchRequest, MAX_OBJECT_SIZE, PAGE_SIZE, RegisteredBackend, ServiceConfig,
-        ServiceError, metrics, pagerange,
+        CacheyService, FetchRequest, MAX_OBJECT_SIZE, MAX_RANGE_END, PAGE_SIZE, RegisteredBackend,
+        ServiceConfig, ServiceError, metrics, pagerange, s3_api,
     };
     use crate::{
         cache::{CacheConfig, CacheKey, CacheValue},
         object_store::{
-            Backend, DownloadError, DownloadLimits, Downloader, ObjectPiece, ReadRequest,
+            Backend, DownloadError, DownloadLimits, Downloader, ObjectHeaders, ObjectPiece,
+            ReadRequest,
         },
         types::{ObjectKey, ObjectKind, ReplicaList, ReplicaName},
     };
@@ -832,6 +877,7 @@ mod tests {
                 kind: kind.clone(),
                 object: object.clone(),
                 range: PAGE_SIZE..2 * PAGE_SIZE,
+                generation: 0,
             },
             CacheValue {
                 replica,
@@ -839,6 +885,7 @@ mod tests {
                 data: data.slice(PAGE_SIZE as usize..),
                 object_size: 3 * PAGE_SIZE,
                 cached_at: 1,
+                headers: Arc::default(),
             },
         );
         let read = |range| {
@@ -987,6 +1034,7 @@ mod tests {
                 kind: kind.clone(),
                 object: object.clone(),
                 range: 100..200,
+                generation: 0,
             })
             .await
             .expect("cache")
@@ -1013,6 +1061,423 @@ mod tests {
         ));
         assert_eq!(request_count.load(Ordering::Relaxed), 2);
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn same_page_fanout_shares_one_download() {
+        let replica = ReplicaName::new("bucket").unwrap();
+        let object = ObjectKey::new("fanout").unwrap();
+        let data = Bytes::from((0..64).collect::<Vec<u8>>());
+        let (endpoint, count, server) =
+            spawn_mock_s3_server(&replica, &object, data.clone(), Duration::from_millis(50)).await;
+        let service = service(&endpoint, ByteSize::mib(16)).await;
+        let request = FetchRequest {
+            backend: None,
+            kind: ObjectKind::new("fanout").unwrap(),
+            object,
+            replicas: ReplicaList::from(replica),
+            byterange: 0..1,
+            object_size: None,
+            exact: false,
+            config: None,
+        };
+        let reads = (0..32).map(|i| {
+            service
+                .clone()
+                .get(
+                    FetchRequest {
+                        byterange: i..i + 2,
+                        ..request.clone()
+                    },
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>()
+        });
+        let results = futures::future::try_join_all(reads).await.expect("read");
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        for (i, chunks) in results.iter().enumerate() {
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].data, data.slice(i..i + 2));
+        }
+        server.abort();
+    }
+
+    /// Returns the object as it was when the read started, once `gate` has a permit.
+    #[derive(Debug)]
+    struct GatedBackend {
+        object: Arc<parking_lot::Mutex<Bytes>>,
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Backend for GatedBackend {
+        type Config = ();
+        type Replica = ();
+
+        fn resolve_replica(&self, _name: &ReplicaName) -> Option<()> {
+            Some(())
+        }
+
+        fn read(
+            &self,
+            _request: ReadRequest<'_, Self>,
+        ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> {
+            let data = self.object.lock().clone();
+            let (started, gate) = (self.started.clone(), self.gate.clone());
+            async move {
+                started.notify_one();
+                let _open = gate.acquire().await.expect("gate");
+                Ok(ObjectPiece {
+                    object_size: data.len() as u64,
+                    data,
+                    mtime: 0,
+                    headers: Arc::default(),
+                })
+            }
+        }
+    }
+
+    /// Returns the requested range of the object as it is when the read runs, tagged with the
+    /// object's first byte as its `ETag`.
+    #[derive(Debug)]
+    struct RangedBackend {
+        object: Arc<parking_lot::Mutex<Bytes>>,
+    }
+
+    impl Backend for RangedBackend {
+        type Config = ();
+        type Replica = ();
+
+        fn resolve_replica(&self, _name: &ReplicaName) -> Option<()> {
+            Some(())
+        }
+
+        fn read(
+            &self,
+            request: ReadRequest<'_, Self>,
+        ) -> impl Future<Output = Result<ObjectPiece, DownloadError>> {
+            let object = self.object.lock().clone();
+            let end = request.range.end.min(object.len() as u64);
+            ready(Ok(ObjectPiece {
+                data: object.slice(request.range.start as usize..end as usize),
+                object_size: object.len() as u64,
+                mtime: 0,
+                headers: Arc::new(ObjectHeaders {
+                    e_tag: Some(format!("\"{}\"", object[0])),
+                    ..ObjectHeaders::default()
+                }),
+            }))
+        }
+    }
+
+    /// An object one byte past a page, made of `byte`, and an API serving it from `backend`.
+    async fn ranged_api(byte: u8) -> (s3_api::S3Api, Arc<parking_lot::Mutex<Bytes>>) {
+        let object = Arc::new(parking_lot::Mutex::new(Bytes::from(vec![
+            byte;
+            PAGE_SIZE as usize
+                + 1
+        ])));
+        let backend = RangedBackend {
+            object: object.clone(),
+        };
+        let service = service_with_backends(
+            ByteSize::mib(64),
+            vec![RegisteredBackend::new("s3", backend)],
+        )
+        .await
+        .expect("service");
+        let api = s3_api::S3Api::new(
+            service,
+            mock_s3_client("http://127.0.0.1:9"),
+            Duration::ZERO,
+        );
+        (api, object)
+    }
+
+    async fn read_whole(
+        api: &s3_api::S3Api,
+    ) -> impl Stream<Item = Result<Bytes, s3_api::ReadError>> {
+        let (first, body) = api
+            .read(
+                ObjectKind::new("bucket").unwrap(),
+                ReplicaName::new("bucket").unwrap(),
+                ObjectKey::new("object").unwrap(),
+                0..MAX_RANGE_END,
+            )
+            .await
+            .expect("read")
+            .expect("read from the cache");
+        assert_eq!(first.object_size, PAGE_SIZE + 1);
+        body
+    }
+
+    async fn goes_to_s3(api: &s3_api::S3Api) -> bool {
+        api.read(
+            ObjectKind::new("bucket").unwrap(),
+            ReplicaName::new("bucket").unwrap(),
+            ObjectKey::new("object").unwrap(),
+            0..MAX_RANGE_END,
+        )
+        .await
+        .expect("read")
+        .is_none()
+    }
+
+    /// Replaces the object with `byte` in the backend, as a write that reached S3 would.
+    async fn write(
+        api: &s3_api::S3Api,
+        object: &Arc<parking_lot::Mutex<Bytes>>,
+        byte: u8,
+        answer: s3s::S3Result<()>,
+    ) -> s3s::S3Result<()> {
+        let object = object.clone();
+        api.forward("PutObject", [("bucket", "object")], async move {
+            *object.lock() = Bytes::from(vec![byte; PAGE_SIZE as usize + 1]);
+            answer
+        })
+        .await
+    }
+
+    fn all(chunks: &[Bytes], byte: u8) -> bool {
+        chunks.iter().all(|chunk| chunk.iter().all(|&b| b == byte))
+    }
+
+    #[tokio::test]
+    async fn a_write_waits_for_a_read_in_flight() {
+        let (api, object) = ranged_api(1).await;
+        let api = Arc::new(api);
+        let body = read_whole(&api).await;
+
+        let written = Arc::new(AtomicBool::new(false));
+        let write = tokio::spawn({
+            let (api, object, written) = (api.clone(), object.clone(), written.clone());
+            async move {
+                api.forward("PutObject", [("bucket", "object")], async move {
+                    *object.lock() = Bytes::from(vec![2; PAGE_SIZE as usize + 1]);
+                    written.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!written.load(Ordering::SeqCst), "write ran during the read");
+
+        let chunks = body.try_collect::<Vec<_>>().await.expect("one version");
+        assert_eq!(
+            chunks.iter().map(Bytes::len).sum::<usize>(),
+            PAGE_SIZE as usize + 1
+        );
+        assert!(all(&chunks, 1));
+
+        write.await.unwrap().expect("write");
+        assert!(written.load(Ordering::SeqCst));
+        let chunks = read_whole(&api)
+            .await
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(all(&chunks, 2), "the next read sees the write");
+    }
+
+    #[tokio::test]
+    async fn a_change_that_skips_cachey_mid_read_fails_the_read() {
+        let (api, object) = ranged_api(1).await;
+        let body = read_whole(&api).await;
+        *object.lock() = Bytes::from(vec![2; PAGE_SIZE as usize + 1]);
+
+        let results = body.collect::<Vec<_>>().await;
+        assert!(matches!(
+            results.as_slice(),
+            [Ok(_), Err(s3_api::ReadError::Changed)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_write_s3_refuses_keeps_the_cache() {
+        let (api, object) = ranged_api(1).await;
+        let warm = read_whole(&api)
+            .await
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(all(&warm, 1));
+
+        // The backend changes only to show whether the next read misses the cache.
+        let refused = write(&api, &object, 2, Err(s3s::s3_error!(PreconditionFailed))).await;
+        assert!(refused.is_err());
+
+        let chunks = read_whole(&api)
+            .await
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(all(&chunks, 1), "the cached copy is still served");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reads_go_to_s3_while_starting_and_after_a_write_with_no_clear_answer() {
+        let (api, object) = ranged_api(1).await;
+        let api = s3_api::S3Api::with_settle(api, Duration::from_mins(1));
+        assert!(
+            goes_to_s3(&api).await,
+            "a write may be in flight from the last run"
+        );
+
+        tokio::time::advance(Duration::from_mins(1)).await;
+        assert!(!goes_to_s3(&api).await);
+
+        let timed_out = write(&api, &object, 2, Err(s3s::s3_error!(InternalError))).await;
+        assert!(timed_out.is_err());
+        assert!(goes_to_s3(&api).await, "S3 may still apply the write");
+
+        tokio::time::advance(Duration::from_mins(1)).await;
+        let chunks = read_whole(&api)
+            .await
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(all(&chunks, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_stops_waiting_for_a_slow_read_and_the_read_fails() {
+        let (api, object) = ranged_api(1).await;
+        let body = read_whole(&api).await;
+
+        let started = tokio::time::Instant::now();
+        write(&api, &object, 2, Ok(())).await.expect("write");
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+
+        let results = body.collect::<Vec<_>>().await;
+        assert!(matches!(
+            results.as_slice(),
+            [Ok(_), Err(s3_api::ReadError::Changed)]
+        ));
+        let chunks = read_whole(&api)
+            .await
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(all(&chunks, 2));
+    }
+
+    #[tokio::test]
+    async fn a_write_of_many_objects_advances_each_once() {
+        let backend = RangedBackend {
+            object: Arc::default(),
+        };
+        let service = service_with_backends(
+            ByteSize::mib(64),
+            vec![RegisteredBackend::new("s3", backend)],
+        )
+        .await
+        .expect("service");
+        let api = s3_api::S3Api::new(
+            service.clone(),
+            mock_s3_client("http://127.0.0.1:9"),
+            Duration::ZERO,
+        );
+        let bucket = ReplicaName::new("bucket").unwrap();
+        let (a, b) = (ObjectKey::new("a").unwrap(), ObjectKey::new("b").unwrap());
+
+        api.forward(
+            "DeleteObjects",
+            [("bucket", "b"), ("bucket", "a"), ("bucket", "b")],
+            async { Ok(()) },
+        )
+        .await
+        .expect("write");
+
+        let generations = [&a, &b].map(|key| service.generations.get(&bucket, key));
+        assert!(generations.iter().all(|&generation| generation > 0));
+        assert_ne!(generations[0], generations[1]);
+        assert_eq!(generations.iter().max(), Some(&2), "each key advanced once");
+    }
+
+    #[tokio::test]
+    async fn writes_of_overlapping_objects_do_not_wait_for_each_other_forever() {
+        let backend = RangedBackend {
+            object: Arc::default(),
+        };
+        let service = service_with_backends(
+            ByteSize::mib(64),
+            vec![RegisteredBackend::new("s3", backend)],
+        )
+        .await
+        .expect("service");
+        let api = Arc::new(s3_api::S3Api::new(
+            service,
+            mock_s3_client("http://127.0.0.1:9"),
+            Duration::ZERO,
+        ));
+        let started = std::time::Instant::now();
+        let writes = [
+            [("bucket", "a"), ("bucket", "b")],
+            [("bucket", "b"), ("bucket", "a")],
+        ]
+        .map(|objects| {
+            let api = api.clone();
+            tokio::spawn(async move {
+                api.forward("DeleteObjects", objects, async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok(())
+                })
+                .await
+            })
+        });
+        for write in writes {
+            write.await.unwrap().expect("write");
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn fill_finishing_after_a_write_is_not_served_to_later_reads() {
+        let backend = GatedBackend {
+            object: Arc::new(parking_lot::Mutex::new(Bytes::from_static(b"old"))),
+            started: Arc::default(),
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let (object_data, started, gate) = (
+            backend.object.clone(),
+            backend.started.clone(),
+            backend.gate.clone(),
+        );
+        let service = service_with_backends(
+            ByteSize::mib(16),
+            vec![RegisteredBackend::new("s3", backend)],
+        )
+        .await
+        .expect("service");
+        let bucket = ReplicaName::new("bucket").unwrap();
+        let object = ObjectKey::new("object").unwrap();
+        let request = FetchRequest {
+            backend: None,
+            kind: ObjectKind::new("bucket").unwrap(),
+            object: object.clone(),
+            replicas: ReplicaList::from(bucket.clone()),
+            byterange: 0..3,
+            object_size: None,
+            exact: false,
+            config: None,
+        };
+        let read = || {
+            service
+                .clone()
+                .get(request.clone(), NonZeroUsize::MIN)
+                .try_collect::<Vec<_>>()
+        };
+
+        let early = tokio::spawn(read());
+        started.notified().await;
+        // What a write through Cachey does: change the object, then advance its generation.
+        *object_data.lock() = Bytes::from_static(b"new");
+        service.generations.advance(bucket, object);
+        gate.add_permits(1);
+
+        assert_eq!(early.await.unwrap().unwrap()[0].data, "old");
+        assert_eq!(read().await.unwrap()[0].data, "new");
     }
 
     #[tokio::test]
@@ -1552,6 +2017,7 @@ mod tests {
                 data,
                 mtime: 0,
                 object_size,
+                headers: Arc::default(),
             }))
         }
     }
@@ -1678,6 +2144,7 @@ mod tests {
                     data: Bytes::from(vec![attempt as u8; len as usize]),
                     mtime: 0,
                     object_size,
+                    headers: Arc::default(),
                 }))
             }
         }
