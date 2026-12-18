@@ -666,6 +666,7 @@ mod coherence {
 /// Reads through Cachey's S3 API, as the app's SDK clients would.
 mod s3_reads {
     use aws_sdk_s3::{
+        config::AppName,
         operation::get_object::{GetObjectError, GetObjectOutput},
         primitives::ByteStream,
     };
@@ -916,6 +917,47 @@ mod s3_reads {
             .await
             .expect_err("unknown key");
         assert_eq!(err.raw_response().unwrap().status().as_u16(), 403);
+    }
+
+    /// Calls count by bucket and by the app ID in their User-Agent: `api` and `ingestion` by
+    /// name, any other ID as `other`, none as empty. A page download counts for the caller whose
+    /// read started it.
+    #[tokio::test]
+    async fn calls_are_counted_by_bucket_and_caller() {
+        let ctx = setup_test_server().await;
+        ctx.put(b"AA".to_vec()).await;
+        for app in ["api", "ingestion", "another-app"] {
+            let config = ctx.writer.config().to_builder();
+            let reader =
+                aws_sdk_s3::Client::from_conf(config.app_name(AppName::new(app).unwrap()).build());
+            let output = reader
+                .get_object()
+                .bucket(&ctx.rustfs.bucket_name)
+                .key(KEY)
+                .send()
+                .await
+                .expect("get through Cachey");
+            assert_eq!(&body(output).await[..], b"AA");
+        }
+
+        let metrics = reqwest::get(format!("{}/metrics", ctx.server_url))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for series in [
+            r#"cachey_s3_requests_total{bucket="test-bucket",caller="api",operation="GetObject",outcome="cache"} 1"#,
+            r#"cachey_s3_requests_total{bucket="test-bucket",caller="ingestion",operation="GetObject",outcome="cache"} 1"#,
+            r#"cachey_s3_requests_total{bucket="test-bucket",caller="other",operation="GetObject",outcome="cache"} 1"#,
+            r#"cachey_downloads_total{caller="api",kind="test-bucket"} 1"#,
+        ] {
+            assert!(metrics.lines().any(|line| line == series), "{series}");
+        }
+        assert!(metrics.contains(
+            r#"cachey_s3_requests_total{bucket="test-bucket",caller="",operation="PutObject",outcome="ok"}"#
+        ));
+        assert!(!metrics.contains(r#"cachey_downloads_total{caller="ingestion""#));
     }
 }
 

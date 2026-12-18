@@ -132,6 +132,9 @@ pub struct FetchRequest {
     pub exact: bool,
     /// Raw `C0-Config` override for the selected client.
     pub config: Option<http::HeaderValue>,
+    /// Who the read is for, by the S3 API caller's app ID; empty when unknown. Not part of the
+    /// cache key: a download is counted for the caller whose read started it.
+    pub caller: &'static str,
 }
 
 impl FetchRequest {
@@ -501,6 +504,7 @@ impl EntryGetExecutor {
             ..
         } = self;
         metrics::entry_request_count(&request.kind, metrics::EntryRequestType::Download);
+        metrics::download_count(&request.kind, request.caller);
 
         let out = client
             .scheduler
@@ -851,6 +855,7 @@ mod tests {
                 object_size: None,
                 exact: false,
                 config: None,
+                caller: "",
             },
             NonZeroUsize::MIN,
         ));
@@ -899,6 +904,7 @@ mod tests {
                     object_size: None,
                     exact: false,
                     config: None,
+                    caller: "",
                 },
                 const { NonZeroUsize::new(2).unwrap() },
             )
@@ -953,6 +959,7 @@ mod tests {
                         object_size: Some(object_size),
                         exact: false,
                         config: None,
+                        caller: "",
                     },
                     NonZeroUsize::MIN,
                 )
@@ -1016,6 +1023,7 @@ mod tests {
                         object_size,
                         exact,
                         config: None,
+                        caller: "",
                     },
                     NonZeroUsize::MIN,
                 )
@@ -1080,6 +1088,7 @@ mod tests {
             object_size: None,
             exact: false,
             config: None,
+            caller: "",
         };
         let reads = (0..32).map(|i| {
             service
@@ -1203,6 +1212,7 @@ mod tests {
                 ReplicaName::new("bucket").unwrap(),
                 ObjectKey::new("object").unwrap(),
                 0..MAX_RANGE_END,
+                "",
             )
             .await
             .expect("read")
@@ -1217,6 +1227,7 @@ mod tests {
             ReplicaName::new("bucket").unwrap(),
             ObjectKey::new("object").unwrap(),
             0..MAX_RANGE_END,
+            "",
         )
         .await
         .expect("read")
@@ -1231,7 +1242,7 @@ mod tests {
         answer: s3s::S3Result<()>,
     ) -> s3s::S3Result<()> {
         let object = object.clone();
-        api.forward("PutObject", [("bucket", "object")], async move {
+        api.forward("PutObject", "", [("bucket", "object")], async move {
             *object.lock() = Bytes::from(vec![byte; PAGE_SIZE as usize + 1]);
             answer
         })
@@ -1252,7 +1263,7 @@ mod tests {
         let write = tokio::spawn({
             let (api, object, written) = (api.clone(), object.clone(), written.clone());
             async move {
-                api.forward("PutObject", [("bucket", "object")], async move {
+                api.forward("PutObject", "", [("bucket", "object")], async move {
                     *object.lock() = Bytes::from(vec![2; PAGE_SIZE as usize + 1]);
                     written.store(true, Ordering::SeqCst);
                     Ok(())
@@ -1383,6 +1394,7 @@ mod tests {
 
         api.forward(
             "DeleteObjects",
+            "",
             [("bucket", "b"), ("bucket", "a"), ("bucket", "b")],
             async { Ok(()) },
         )
@@ -1419,7 +1431,7 @@ mod tests {
         .map(|objects| {
             let api = api.clone();
             tokio::spawn(async move {
-                api.forward("DeleteObjects", objects, async {
+                api.forward("DeleteObjects", "", objects, async {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     Ok(())
                 })
@@ -1461,6 +1473,7 @@ mod tests {
             object_size: None,
             exact: false,
             config: None,
+            caller: "",
         };
         let read = || {
             service
@@ -1514,6 +1527,7 @@ mod tests {
                         object_size: None,
                         exact: false,
                         config: None,
+                        caller: "",
                     },
                     NonZeroUsize::MIN,
                 )
@@ -1559,6 +1573,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shared_download_counts_for_the_caller_that_started_it() {
+        let kind = ObjectKind::new("caller-downloads").unwrap();
+        let object = ObjectKey::new("object").unwrap();
+        let replica = ReplicaName::new("bucket").unwrap();
+        let (endpoint, request_count, server_handle) = spawn_mock_s3_server(
+            &replica,
+            &object,
+            Bytes::from_static(b"one page"),
+            Duration::from_millis(50),
+        )
+        .await;
+        let service = service(&endpoint, ByteSize::mib(16)).await;
+
+        let read = |caller| {
+            service
+                .clone()
+                .get(
+                    FetchRequest {
+                        backend: None,
+                        kind: kind.clone(),
+                        object: object.clone(),
+                        replicas: ReplicaList::from(replica.clone()),
+                        byterange: 0..3,
+                        object_size: None,
+                        exact: false,
+                        config: None,
+                        caller,
+                    },
+                    NonZeroUsize::MIN,
+                )
+                .try_collect::<Vec<_>>()
+        };
+        let (first, second) = tokio::join!(biased; read("api"), read("ingestion"));
+        first.expect("read");
+        second.expect("read");
+
+        assert_eq!(request_count.load(Ordering::Relaxed), 1);
+        let snapshot = metrics::gather(&[]).unwrap();
+        let text = std::str::from_utf8(&snapshot).unwrap();
+        assert!(
+            text.contains("cachey_downloads_total{caller=\"api\",kind=\"caller-downloads\"} 1\n")
+        );
+        assert!(
+            !text
+                .contains("cachey_downloads_total{caller=\"ingestion\",kind=\"caller-downloads\"}")
+        );
+        server_handle.abort();
+    }
+
+    #[tokio::test]
     async fn rejects_known_object_size_exceeding_max_object_size() {
         let service = service("http://unused.invalid", ByteSize::mib(16)).await;
         let result = service
@@ -1572,6 +1636,7 @@ mod tests {
                     object_size: Some(MAX_OBJECT_SIZE + 1),
                     exact: false,
                     config: None,
+                    caller: "",
                 },
                 NonZeroUsize::MIN,
             )
@@ -2164,6 +2229,7 @@ mod tests {
             object_size: None,
             exact: false,
             config: None,
+            caller: "",
         };
         let chunks = service
             .get(request, NonZeroUsize::MIN)

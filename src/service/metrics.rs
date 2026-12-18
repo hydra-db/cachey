@@ -462,20 +462,36 @@ pub fn gather(registries: &[prometheus::Registry]) -> prometheus::Result<Bytes> 
     Ok(buffer.into_inner().freeze())
 }
 
-/// One S3 API request. A read's outcome is `cache` or `s3`, by where its bytes came from. A
-/// write's outcome is `ok`, `refused` (S3 answered with a client error, so nothing changed) or
-/// `uncertain` (no clear answer from S3).
-pub fn s3_request(operation: &str, outcome: &str) {
+/// One S3 API request, by the bucket it names (empty for none) and its caller. A read's outcome
+/// is `cache` or `s3`, by where its bytes came from. A write's outcome is `ok`, `refused` (S3
+/// answered with a client error, so nothing changed) or `uncertain` (no clear answer from S3).
+pub fn s3_request(operation: &str, bucket: &str, caller: &str, outcome: &str) {
     static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
         register_int_counter_vec!(
             "cachey_s3_requests_total",
-            "S3 API requests by operation and outcome",
-            &["operation", "outcome"]
+            "S3 API requests by operation, bucket, caller and outcome",
+            &["operation", "bucket", "caller", "outcome"]
         )
         .unwrap()
     });
 
-    COUNTER.with_label_values(&[operation, outcome]).inc();
+    COUNTER
+        .with_label_values(&[operation, bucket, caller, outcome])
+        .inc();
+}
+
+/// One cache entry download, counted for the caller whose read started it.
+pub fn download_count(kind: &ObjectKind, caller: &str) {
+    static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        register_int_counter_vec!(
+            "cachey_downloads_total",
+            "Cache entry downloads by the caller whose read started them",
+            &["kind", "caller"]
+        )
+        .unwrap()
+    });
+
+    COUNTER.with_label_values(&[&**kind, caller]).inc();
 }
 
 /// Time a read or a write waited for its object's lock.
