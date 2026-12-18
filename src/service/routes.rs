@@ -332,6 +332,7 @@ pub async fn fetch(
         object_size,
         exact,
         config,
+        caller: "",
     };
 
     let multi = match FetchPlan::new(&service, request) {
