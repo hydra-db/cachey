@@ -1,4 +1,4 @@
-use std::{sync::LazyLock, time::Duration};
+use std::{collections::HashSet, sync::LazyLock, time::Duration};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
@@ -462,20 +462,51 @@ pub fn gather(registries: &[prometheus::Registry]) -> prometheus::Result<Bytes> 
     Ok(buffer.into_inner().freeze())
 }
 
-/// One S3 API request. A read's outcome is `cache` or `s3`, by where its bytes came from. A
-/// write's outcome is `ok`, `refused` (S3 answered with a client error, so nothing changed) or
-/// `uncertain` (no clear answer from S3).
-pub fn s3_request(operation: &str, outcome: &str) {
+/// Buckets with a label of their own. Past this many, any other bucket counts as `other`, so a
+/// client naming made-up buckets cannot add series without end.
+const BUCKET_LABELS: usize = 1000;
+
+/// One S3 API request, by the bucket it names (empty for none) and its caller. A read's outcome
+/// is `cache` or `s3`, by where its bytes came from. A write's outcome is `ok`, `refused` (S3
+/// answered with a client error, so nothing changed) or `uncertain` (no clear answer from S3).
+pub fn s3_request(operation: &str, bucket: &str, caller: &str, outcome: &str) {
     static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
         register_int_counter_vec!(
             "cachey_s3_requests_total",
-            "S3 API requests by operation and outcome",
-            &["operation", "outcome"]
+            "S3 API requests by operation, bucket, caller and outcome",
+            &["operation", "bucket", "caller", "outcome"]
+        )
+        .unwrap()
+    });
+    static LABELLED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+    let bucket = {
+        let mut labelled = LABELLED.lock();
+        if labelled.contains(bucket)
+            || (labelled.len() < BUCKET_LABELS && labelled.insert(bucket.to_owned()))
+        {
+            bucket
+        } else {
+            "other"
+        }
+    };
+    COUNTER
+        .with_label_values(&[operation, bucket, caller, outcome])
+        .inc();
+}
+
+/// One cache entry download, counted for the caller whose read started it.
+pub fn download_count(kind: &ObjectKind, caller: &str) {
+    static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        register_int_counter_vec!(
+            "cachey_downloads_total",
+            "Cache entry downloads by the caller whose read started them",
+            &["kind", "caller"]
         )
         .unwrap()
     });
 
-    COUNTER.with_label_values(&[operation, outcome]).inc();
+    COUNTER.with_label_values(&[&**kind, caller]).inc();
 }
 
 /// Time a read or a write waited for its object's lock.
@@ -509,8 +540,23 @@ pub fn s3_event(event: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplicaCollectors, gather};
+    use super::{BUCKET_LABELS, ReplicaCollectors, gather, s3_request};
     use crate::{object_store::ReplicaMetrics, types::ReplicaName};
+
+    #[test]
+    fn buckets_past_the_label_cap_count_as_other() -> eyre::Result<()> {
+        for index in 0..=BUCKET_LABELS {
+            s3_request("BucketCapTest", &format!("cap-{index}"), "", "s3");
+        }
+
+        let snapshot = gather(&[])?;
+        let text = std::str::from_utf8(&snapshot)?;
+        assert!(!text.contains(&format!("bucket=\"cap-{BUCKET_LABELS}\"")));
+        assert!(text.contains(
+            r#"cachey_s3_requests_total{bucket="other",caller="",operation="BucketCapTest",outcome="s3"}"#
+        ));
+        Ok(())
+    }
 
     #[test]
     fn replica_metrics_preserve_backend_and_replica_boundaries() -> eyre::Result<()> {

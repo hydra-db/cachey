@@ -15,7 +15,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use axum::{error_handling::HandleError, http::StatusCode};
+use axum::{
+    error_handling::HandleError,
+    http::{HeaderMap, StatusCode, header::USER_AGENT},
+};
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use s3s::{
@@ -55,6 +58,10 @@ const READ_AHEAD: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 /// read still running then gets its later pages from the new version, and the `ETag` check ends
 /// it, so it never returns a mix of two versions.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
+
+/// The app IDs counted by name. Any other counts as `other`, so the caller label keeps a few
+/// values whatever clients send.
+const CALLERS: [&str; 2] = ["api", "ingestion"];
 
 /// Serves `api` on every path `router` does not route.
 pub(super) fn add_to(router: axum::Router, api: S3Api, auth: SimpleAuth) -> axum::Router {
@@ -102,6 +109,7 @@ impl S3Api {
     pub(super) async fn forward<'a, T: Send + 'static>(
         &self,
         operation: &'static str,
+        caller: &'static str,
         objects: impl IntoIterator<Item = (&'a str, &'a str)>,
         write: impl Future<Output = S3Result<T>> + Send + 'static,
     ) -> S3Result<T> {
@@ -112,6 +120,8 @@ impl S3Api {
             .map_err(|_| s3_error!(InvalidArgument, "Cachey cannot read this bucket or key"))?;
         objects.sort();
         objects.dedup();
+        // The objects of one write are all in its one bucket.
+        let bucket = objects.first().map(|(bucket, _)| bucket.clone());
 
         let started = Instant::now();
         let mut locks = Vec::with_capacity(objects.len());
@@ -139,7 +149,12 @@ impl S3Api {
                 }
             }
             drop(locks);
-            metrics::s3_request(operation, outcome);
+            metrics::s3_request(
+                operation,
+                bucket.as_deref().unwrap_or_default(),
+                caller,
+                outcome,
+            );
             result
         })
         .await
@@ -156,6 +171,7 @@ impl S3Api {
         bucket: ReplicaName,
         key: ObjectKey,
         range: Range<u64>,
+        caller: &'static str,
     ) -> Result<
         Option<(
             Chunk,
@@ -179,6 +195,7 @@ impl S3Api {
             object_size,
             exact: false,
             config: None,
+            caller,
         };
         // The first page alone, to learn the object's size before asking for pages past its end.
         let first_page_end = (range.start / PAGE_SIZE + 1) * PAGE_SIZE;
@@ -237,27 +254,28 @@ impl S3 for S3Api {
         &self,
         req: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
+        let caller = caller(&req.headers);
         let Some((kind, bucket, key, range)) = cacheable(&req.input) else {
-            metrics::s3_request("GetObject", "s3");
+            metrics::s3_request("GetObject", &req.input.bucket, caller, "s3");
             return self.proxy.get_object(req).await;
         };
-        match self.read(kind, bucket, key, range.clone()).await {
+        match self.read(kind, bucket, key, range.clone(), caller).await {
             Ok(Some((first, body))) => {
-                metrics::s3_request("GetObject", "cache");
+                metrics::s3_request("GetObject", &req.input.bucket, caller, "cache");
                 Ok(S3Response::new(output(&req.input, &range, &first, body)?))
             }
             Ok(None) => {
-                metrics::s3_request("GetObject", "s3");
+                metrics::s3_request("GetObject", &req.input.bucket, caller, "s3");
                 self.proxy.get_object(req).await
             }
             Err(ServiceError::Download(DownloadError::NoSuchKey)) => {
-                metrics::s3_request("GetObject", "cache");
+                metrics::s3_request("GetObject", &req.input.bucket, caller, "cache");
                 Err(s3_error!(NoSuchKey))
             }
             // S3 answers what the cache cannot, such as an empty object or a range past the end.
             Err(err) => {
                 debug!(%err, "GetObject goes to S3");
-                metrics::s3_request("GetObject", "s3");
+                metrics::s3_request("GetObject", &req.input.bucket, caller, "s3");
                 self.proxy.get_object(req).await
             }
         }
@@ -267,7 +285,7 @@ impl S3 for S3Api {
         &self,
         req: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
-        metrics::s3_request("HeadObject", "s3");
+        metrics::s3_request("HeadObject", &req.input.bucket, caller(&req.headers), "s3");
         self.proxy.head_object(req).await
     }
 
@@ -275,7 +293,7 @@ impl S3 for S3Api {
         &self,
         req: S3Request<ListBucketsInput>,
     ) -> S3Result<S3Response<ListBucketsOutput>> {
-        metrics::s3_request("ListBuckets", "s3");
+        metrics::s3_request("ListBuckets", "", caller(&req.headers), "s3");
         self.proxy.list_buckets(req).await
     }
 
@@ -283,7 +301,7 @@ impl S3 for S3Api {
         &self,
         req: S3Request<HeadBucketInput>,
     ) -> S3Result<S3Response<HeadBucketOutput>> {
-        metrics::s3_request("HeadBucket", "s3");
+        metrics::s3_request("HeadBucket", &req.input.bucket, caller(&req.headers), "s3");
         self.proxy.head_bucket(req).await
     }
 
@@ -291,7 +309,12 @@ impl S3 for S3Api {
         &self,
         req: S3Request<ListObjectsV2Input>,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
-        metrics::s3_request("ListObjectsV2", "s3");
+        metrics::s3_request(
+            "ListObjectsV2",
+            &req.input.bucket,
+            caller(&req.headers),
+            "s3",
+        );
         self.proxy.list_objects_v2(req).await
     }
 
@@ -299,7 +322,7 @@ impl S3 for S3Api {
         &self,
         req: S3Request<ListObjectsInput>,
     ) -> S3Result<S3Response<ListObjectsOutput>> {
-        metrics::s3_request("ListObjects", "s3");
+        metrics::s3_request("ListObjects", &req.input.bucket, caller(&req.headers), "s3");
         self.proxy.list_objects(req).await
     }
 
@@ -320,9 +343,12 @@ impl S3 for S3Api {
         });
         let (bucket, key) = (req.input.bucket.clone(), req.input.key.clone());
         let proxy = self.proxy.clone();
-        self.forward("PutObject", [(&*bucket, &*key)], async move {
-            proxy.put_object(req).await
-        })
+        self.forward(
+            "PutObject",
+            caller(&req.headers),
+            [(&*bucket, &*key)],
+            async move { proxy.put_object(req).await },
+        )
         .await
     }
 
@@ -332,9 +358,12 @@ impl S3 for S3Api {
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
         let (bucket, key) = (req.input.bucket.clone(), req.input.key.clone());
         let proxy = self.proxy.clone();
-        self.forward("DeleteObject", [(&*bucket, &*key)], async move {
-            proxy.delete_object(req).await
-        })
+        self.forward(
+            "DeleteObject",
+            caller(&req.headers),
+            [(&*bucket, &*key)],
+            async move { proxy.delete_object(req).await },
+        )
         .await
     }
 
@@ -350,6 +379,7 @@ impl S3 for S3Api {
         let proxy = self.proxy.clone();
         self.forward(
             "DeleteObjects",
+            caller(&req.headers),
             keys.iter().map(|key| (&*bucket, &**key)),
             async move { proxy.delete_objects(req).await },
         )
@@ -364,9 +394,12 @@ impl S3 for S3Api {
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let (bucket, key) = (req.input.bucket.clone(), req.input.key.clone());
         let proxy = self.proxy.clone();
-        self.forward("CopyObject", [(&*bucket, &*key)], async move {
-            proxy.copy_object(req).await
-        })
+        self.forward(
+            "CopyObject",
+            caller(&req.headers),
+            [(&*bucket, &*key)],
+            async move { proxy.copy_object(req).await },
+        )
         .await
     }
 
@@ -375,7 +408,12 @@ impl S3 for S3Api {
         &self,
         req: S3Request<CreateMultipartUploadInput>,
     ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
-        metrics::s3_request("CreateMultipartUpload", "s3");
+        metrics::s3_request(
+            "CreateMultipartUpload",
+            &req.input.bucket,
+            caller(&req.headers),
+            "s3",
+        );
         self.proxy.create_multipart_upload(req).await
     }
 
@@ -383,7 +421,7 @@ impl S3 for S3Api {
         &self,
         req: S3Request<UploadPartInput>,
     ) -> S3Result<S3Response<UploadPartOutput>> {
-        metrics::s3_request("UploadPart", "s3");
+        metrics::s3_request("UploadPart", &req.input.bucket, caller(&req.headers), "s3");
         self.proxy.upload_part(req).await
     }
 
@@ -391,7 +429,12 @@ impl S3 for S3Api {
         &self,
         req: S3Request<UploadPartCopyInput>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
-        metrics::s3_request("UploadPartCopy", "s3");
+        metrics::s3_request(
+            "UploadPartCopy",
+            &req.input.bucket,
+            caller(&req.headers),
+            "s3",
+        );
         self.proxy.upload_part_copy(req).await
     }
 
@@ -399,7 +442,7 @@ impl S3 for S3Api {
         &self,
         req: S3Request<ListPartsInput>,
     ) -> S3Result<S3Response<ListPartsOutput>> {
-        metrics::s3_request("ListParts", "s3");
+        metrics::s3_request("ListParts", &req.input.bucket, caller(&req.headers), "s3");
         self.proxy.list_parts(req).await
     }
 
@@ -407,7 +450,12 @@ impl S3 for S3Api {
         &self,
         req: S3Request<ListMultipartUploadsInput>,
     ) -> S3Result<S3Response<ListMultipartUploadsOutput>> {
-        metrics::s3_request("ListMultipartUploads", "s3");
+        metrics::s3_request(
+            "ListMultipartUploads",
+            &req.input.bucket,
+            caller(&req.headers),
+            "s3",
+        );
         self.proxy.list_multipart_uploads(req).await
     }
 
@@ -415,7 +463,12 @@ impl S3 for S3Api {
         &self,
         req: S3Request<AbortMultipartUploadInput>,
     ) -> S3Result<S3Response<AbortMultipartUploadOutput>> {
-        metrics::s3_request("AbortMultipartUpload", "s3");
+        metrics::s3_request(
+            "AbortMultipartUpload",
+            &req.input.bucket,
+            caller(&req.headers),
+            "s3",
+        );
         self.proxy.abort_multipart_upload(req).await
     }
 
@@ -425,9 +478,12 @@ impl S3 for S3Api {
     ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
         let (bucket, key) = (req.input.bucket.clone(), req.input.key.clone());
         let proxy = self.proxy.clone();
-        self.forward("CompleteMultipartUpload", [(&*bucket, &*key)], async move {
-            proxy.complete_multipart_upload(req).await
-        })
+        self.forward(
+            "CompleteMultipartUpload",
+            caller(&req.headers),
+            [(&*bucket, &*key)],
+            async move { proxy.complete_multipart_upload(req).await },
+        )
         .await
     }
 }
@@ -447,6 +503,22 @@ fn write_outcome<T>(result: &S3Result<T>) -> &'static str {
         }
         Err(_) => "uncertain",
     }
+}
+
+/// The caller a request names with `app/<id>` in its User-Agent, as AWS SDKs send an app ID: one
+/// of [`CALLERS`], `other` for any other ID, and empty without one.
+fn caller(headers: &HeaderMap) -> &'static str {
+    let Some(app_id) = headers
+        .get(USER_AGENT)
+        .and_then(|agent| agent.to_str().ok())
+        .and_then(|agent| agent.split(' ').find_map(|part| part.strip_prefix("app/")))
+    else {
+        return "";
+    };
+    CALLERS
+        .into_iter()
+        .find(|&caller| caller == app_id)
+        .unwrap_or("other")
 }
 
 /// What the cache needs to serve the read. A read with a condition, version, part, customer key
