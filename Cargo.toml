@@ -11,6 +11,7 @@ description = "Read-through cache for object storage"
 async-stream = "0.3"
 async-trait = "0.1"
 aws-config = "1.14"
+aws-sdk-dynamodb = { version = "1.144", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 aws-sdk-s3 = { version = "1.165", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 aws-smithy-runtime-api = "1.22"
 axum = { version = "0.8", features = ["macros"] }

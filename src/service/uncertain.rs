@@ -4,6 +4,10 @@
 //!
 //! Every object counts as uncertain for the same time after a start, because the last run may
 //! have stopped with writes still in flight.
+//!
+//! When Cachey watches the table of direct writes (see `direct_writes`), every object also counts
+//! as uncertain whenever Cachey has not checked that table lately, because a write it did not see
+//! may be under way.
 
 use std::time::Duration;
 
@@ -23,6 +27,8 @@ pub(super) struct Uncertain {
     objects: DashMap<Object, Instant>,
     /// When `mark` last dropped the expired objects.
     pruned_at: Mutex<Instant>,
+    /// With the table of direct writes watched, until when objects not marked are certain.
+    checked_until: Mutex<Option<Instant>>,
 }
 
 impl Uncertain {
@@ -33,7 +39,19 @@ impl Uncertain {
             window,
             objects: DashMap::new(),
             pruned_at: Mutex::new(Instant::now()),
+            checked_until: Mutex::new(None),
         }
+    }
+
+    /// Makes every object uncertain until `checked` is first called.
+    pub(super) fn expect_checks(&self) {
+        *self.checked_until.lock() = Some(Instant::now());
+    }
+
+    /// Records a complete check of the table of direct writes: objects not marked are certain
+    /// until `until`.
+    pub(super) fn checked(&self, until: Instant) {
+        *self.checked_until.lock() = Some(until);
     }
 
     pub(super) fn mark(&self, object: Object) {
@@ -51,7 +69,8 @@ impl Uncertain {
 
     pub(super) fn contains(&self, object: &Object) -> bool {
         let now = Instant::now();
-        if now < self.starting_until {
+        if now < self.starting_until || self.checked_until.lock().is_some_and(|until| now >= until)
+        {
             return true;
         }
         self.objects.remove_if(object, |_, until| *until <= now);
@@ -113,6 +132,36 @@ mod tests {
         assert!(uncertain.contains(&object("recent")), "a live mark is kept");
         assert!(uncertain.contains(&object("new")));
         assert!(!uncertain.contains(&object("never-read-0")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_recent_check_every_object_is_uncertain() {
+        let uncertain = Uncertain::new(Duration::ZERO);
+        assert!(!uncertain.contains(&object("a")), "no checks expected yet");
+
+        uncertain.expect_checks();
+        assert!(uncertain.contains(&object("a")), "not checked yet");
+
+        uncertain.checked(Instant::now() + Duration::from_secs(2));
+        assert!(!uncertain.contains(&object("a")));
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(!uncertain.contains(&object("a")));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(uncertain.contains(&object("a")), "the check is too old");
+
+        uncertain.checked(Instant::now() + Duration::from_secs(2));
+        assert!(!uncertain.contains(&object("a")), "checked again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recent_check_leaves_marked_objects_uncertain() {
+        let uncertain = Uncertain::new(Duration::from_mins(1));
+        tokio::time::advance(Duration::from_mins(1)).await;
+        uncertain.expect_checks();
+        uncertain.mark(object("a"));
+        uncertain.checked(Instant::now() + Duration::from_secs(2));
+        assert!(uncertain.contains(&object("a")));
+        assert!(!uncertain.contains(&object("b")));
     }
 
     #[tokio::test(start_paused = true)]

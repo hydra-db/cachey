@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 use crate::{
     cache::{CacheConfig, DiskCacheConfig, DiskCacheKind},
     object_store::DownloadLimits,
-    service::{CacheyService, DEFAULT_BACKEND, RegisteredBackend, ServiceConfig},
+    service::{CacheyService, DEFAULT_BACKEND, DirectWrites, RegisteredBackend, ServiceConfig},
 };
 
 const MAX_CONCURRENT_STREAMS: u32 = 1024;
@@ -26,6 +26,9 @@ const MAX_CONCURRENT_STREAMS: u32 = 1024;
 /// Cachey serves no `/fetch`.
 const S3_ACCESS_KEY_ID: &str = "CACHEY_S3_ACCESS_KEY_ID";
 const S3_SECRET_ACCESS_KEY: &str = "CACHEY_S3_SECRET_ACCESS_KEY";
+/// The table of objects that clients wrote straight to S3 because they could not reach Cachey.
+/// Without it, Cachey does not know about such writes.
+const DIRECT_WRITES_TABLE: &str = "CACHEY_DIRECT_WRITES_TABLE";
 /// How long reads skip the cache after a start and after a write S3 gave no clear answer to,
 /// so a write still in flight in S3 cannot leave an old copy in the cache.
 const S3_SETTLE: Duration = Duration::from_mins(1);
@@ -200,10 +203,15 @@ pub async fn run(backends: impl IntoIterator<Item = RegisteredBackend>) -> eyre:
     let app = match (env::var(S3_ACCESS_KEY_ID), env::var(S3_SECRET_ACCESS_KEY)) {
         (Ok(access_key), Ok(secret_key)) => {
             info!("serving the S3 API");
+            let direct_writes = env::var(DIRECT_WRITES_TABLE)
+                .ok()
+                .filter(|table| !table.is_empty())
+                .map(|table| DirectWrites::new(&aws_config, table));
             service.into_router_with_s3(
                 s3_client,
                 SimpleAuth::from_single(access_key, secret_key),
                 S3_SETTLE,
+                direct_writes,
             )
         }
         (Err(_), Err(_)) => service.into_router(),

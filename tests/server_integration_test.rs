@@ -4,7 +4,7 @@ use bytes::{Bytes, BytesMut};
 use bytesize::ByteSize;
 use cachey::{
     cache::CacheConfig,
-    service::{CacheyService, PAGE_SIZE, RegisteredBackend, ServiceConfig},
+    service::{CacheyService, DirectWrites, PAGE_SIZE, RegisteredBackend, ServiceConfig},
 };
 use common::{RustfsTestContext, s3_client, upload_test_object};
 use http_body_util::BodyExt;
@@ -23,15 +23,15 @@ struct TestContext {
 
 /// A server that serves the S3 API, and with it no `/fetch`.
 async fn setup_test_server() -> TestContext {
-    start_server(true).await
+    start_server(true, None).await
 }
 
 /// A server without the S3 API, which serves `/fetch`.
 async fn setup_fetch_test_server() -> TestContext {
-    start_server(false).await
+    start_server(false, None).await
 }
 
-async fn start_server(s3_api: bool) -> TestContext {
+async fn start_server(s3_api: bool, direct_writes: Option<DirectWrites>) -> TestContext {
     let rustfs = common::setup_rustfs().await;
     let service_config = ServiceConfig {
         backends: vec![RegisteredBackend::new("s3", rustfs.client.clone())],
@@ -53,6 +53,7 @@ async fn start_server(s3_api: bool) -> TestContext {
             rustfs.client.clone(),
             SimpleAuth::from_single(WRITE_KEY, WRITE_KEY),
             std::time::Duration::ZERO,
+            direct_writes,
         )
     } else {
         cachey.into_router()
@@ -1362,6 +1363,208 @@ mod s3_writes {
         assert_eq!(
             ctx.read_key("doc").await.unwrap(),
             ctx.origin_bytes("doc").await
+        );
+    }
+}
+
+/// Objects that clients wrote straight to S3, listed in the table of direct writes Cachey watches.
+mod direct_writes {
+    use std::time::Duration;
+
+    use aws_config::BehaviorVersion;
+    use aws_sdk_dynamodb::{
+        config::{Credentials, Region, SharedCredentialsProvider},
+        types::{
+            AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
+            ScalarAttributeType,
+        },
+    };
+    use bytes::Bytes;
+    use testcontainers::{
+        ContainerAsync, GenericImage,
+        core::{WaitFor, wait::HttpWaitStrategy},
+        runners::AsyncRunner,
+    };
+
+    use super::{DirectWrites, TestContext, start_server, upload_test_object};
+
+    const TABLE: &str = "cachey-direct-writes-test";
+
+    struct DirectWritesContext {
+        cachey: TestContext,
+        dynamodb: aws_sdk_dynamodb::Client,
+        _dynamodb_container: ContainerAsync<GenericImage>,
+    }
+
+    async fn setup() -> DirectWritesContext {
+        // `amazon/dynamodb-local`, the image the hydradb-application local stack runs. It answers
+        // 400 to a bare GET once it serves requests; its log line comes earlier.
+        let container = GenericImage::new("amazon/dynamodb-local", "2.5.3")
+            .with_wait_for(WaitFor::http(
+                HttpWaitStrategy::new("/")
+                    .with_port(8000u16.into())
+                    .with_expected_status_code(400u16),
+            ))
+            .start()
+            .await
+            .expect("Failed to start DynamoDB Local container");
+        let port = container.get_host_port_ipv4(8000).await.unwrap();
+        let config = aws_config::SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+            .endpoint_url(format!("http://127.0.0.1:{port}"))
+            .region(Region::new("us-east-1"))
+            .build();
+        let dynamodb = aws_sdk_dynamodb::Client::new(&config);
+        create_table(&dynamodb).await;
+        let direct_writes = DirectWrites::new(&config, TABLE);
+        let cachey = start_server(true, Some(direct_writes)).await;
+        let ctx = DirectWritesContext {
+            cachey,
+            dynamodb,
+            _dynamodb_container: container,
+        };
+        // Reads skip the cache until Cachey has checked the table. A handled row shows a check
+        // ran; the pause covers the moment between its delete and the end of the check.
+        ctx.save_row(format!("{}/probe", ctx.cachey.rustfs.bucket_name))
+            .await;
+        ctx.wait_until_handled().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ctx
+    }
+
+    async fn create_table(client: &aws_sdk_dynamodb::Client) {
+        client
+            .create_table()
+            .table_name(TABLE)
+            .key_schema(
+                KeySchemaElement::builder()
+                    .attribute_name("object")
+                    .key_type(KeyType::Hash)
+                    .build()
+                    .unwrap(),
+            )
+            .attribute_definitions(
+                AttributeDefinition::builder()
+                    .attribute_name("object")
+                    .attribute_type(ScalarAttributeType::S)
+                    .build()
+                    .unwrap(),
+            )
+            .billing_mode(BillingMode::PayPerRequest)
+            .send()
+            .await
+            .expect("create table");
+    }
+
+    impl DirectWritesContext {
+        /// Writes `key` through Cachey, then reads it so its copy is cached.
+        async fn cache(&self, key: &str, data: &'static [u8]) {
+            let origin = &self.cachey.rustfs;
+            upload_test_object(&self.cachey.writer, &origin.bucket_name, key, data.into()).await;
+            assert_eq!(self.read(key).await, data);
+        }
+
+        /// Writes `key` straight to S3, as a client that cannot reach Cachey does.
+        async fn write_direct(&self, key: &str, data: &'static [u8]) {
+            let origin = &self.cachey.rustfs;
+            upload_test_object(&origin.client, &origin.bucket_name, key, data.into()).await;
+        }
+
+        async fn read(&self, key: &str) -> Bytes {
+            self.cachey
+                .writer
+                .get_object()
+                .bucket(&self.cachey.rustfs.bucket_name)
+                .key(key)
+                .send()
+                .await
+                .expect("read through Cachey")
+                .body
+                .collect()
+                .await
+                .unwrap()
+                .into_bytes()
+        }
+
+        async fn save_row(&self, object: String) {
+            self.dynamodb
+                .put_item()
+                .table_name(TABLE)
+                .item("object", AttributeValue::S(object))
+                .send()
+                .await
+                .expect("save row");
+        }
+
+        async fn rows(&self) -> usize {
+            self.dynamodb
+                .scan()
+                .table_name(TABLE)
+                .consistent_read(true)
+                .send()
+                .await
+                .expect("scan")
+                .items()
+                .len()
+        }
+
+        /// Waits for Cachey to handle and delete every row.
+        async fn wait_until_handled(&self) {
+            for _ in 0..100 {
+                if self.rows().await == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("Cachey left rows in the table");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_drops_the_copy_of_its_object_only() {
+        let ctx = setup().await;
+        ctx.cache("a", b"a v1").await;
+        ctx.cache("b", b"b v1").await;
+        ctx.write_direct("a", b"a v2").await;
+        ctx.write_direct("b", b"b v2").await;
+        assert_eq!(ctx.read("a").await, &b"a v1"[..], "Cachey serves its copy");
+
+        let bucket = &ctx.cachey.rustfs.bucket_name;
+        ctx.save_row(format!("{bucket}/a")).await;
+        ctx.save_row("a row naming no object".to_owned()).await;
+        ctx.wait_until_handled().await;
+
+        assert_eq!(ctx.read("a").await, &b"a v2"[..], "a's copy was dropped");
+        assert_eq!(
+            ctx.read("b").await,
+            &b"b v1"[..],
+            "b had no row, so its copy is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_skip_the_cache_while_the_table_cannot_be_read() {
+        let ctx = setup().await;
+        ctx.cache("a", b"a v1").await;
+        ctx.write_direct("a", b"a v2").await;
+        assert_eq!(ctx.read("a").await, &b"a v1"[..], "Cachey serves its copy");
+
+        ctx.dynamodb
+            .delete_table()
+            .table_name(TABLE)
+            .send()
+            .await
+            .expect("delete table");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(ctx.read("a").await, &b"a v2"[..], "the read went to S3");
+
+        create_table(&ctx.dynamodb).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            ctx.read("a").await,
+            &b"a v1"[..],
+            "checks work again, so reads use the cache again"
         );
     }
 }

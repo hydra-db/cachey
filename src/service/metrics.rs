@@ -527,8 +527,9 @@ pub fn s3_lock_wait(lock: &str, waited: Duration) {
 }
 
 /// Rare events of the S3 API: `read_changed` (an object changed in S3 during a read from the
-/// cache, so the read failed) and `write_stopped_waiting` (a write stopped waiting for slow
-/// reads and went ahead).
+/// cache, so the read failed), `write_stopped_waiting` (a write stopped waiting for slow reads
+/// and went ahead), `direct_write` (a client wrote an object straight to S3, and Cachey dropped
+/// its copy) and `direct_writes_unread` (a check of the table of direct writes failed).
 pub fn s3_event(event: &str) {
     static COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
         register_int_counter_vec!("cachey_s3_events_total", "Rare S3 API events", &["event"])
