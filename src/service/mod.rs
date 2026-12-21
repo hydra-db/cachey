@@ -18,6 +18,8 @@ use parking_lot::Mutex;
 mod backend;
 use backend::ErasedBackend;
 pub use backend::RegisteredBackend;
+mod direct_writes;
+pub use direct_writes::DirectWrites;
 mod generations;
 use generations::Generations;
 mod metrics;
@@ -446,7 +448,9 @@ impl CacheyService {
     /// Serves Cachey's own pages, and S3 to clients that sign with `auth`'s key: `GetObject`
     /// from the cache, and the calls that list objects, write them or upload them in parts through
     /// `s3`. For `settle` after the start, and after a write S3 gave no clear answer to, reads skip
-    /// the cache: S3 may still be applying a write Cachey stopped waiting for.
+    /// the cache: S3 may still be applying a write Cachey stopped waiting for. With
+    /// `direct_writes`, objects that clients wrote straight to S3 are handled the same way, and
+    /// reads skip the cache whenever Cachey has not checked that table lately.
     ///
     /// `/fetch` is not served here. It takes no key and does not skip the cache after such a
     /// write, so a caller could fill the cache that `GetObject` reads with stale bytes or with
@@ -456,8 +460,13 @@ impl CacheyService {
         s3: aws_sdk_s3::Client,
         auth: s3s::auth::SimpleAuth,
         settle: Duration,
+        direct_writes: Option<DirectWrites>,
     ) -> axum::Router {
         let api = s3_api::S3Api::new(self.clone(), s3, settle);
+        if let Some(direct_writes) = direct_writes {
+            api.uncertain().expect_checks();
+            tokio::spawn(direct_writes.watch(api.clone()));
+        }
         s3_api::add_to(Self::admin_routes().with_state(self), api, auth)
     }
 }

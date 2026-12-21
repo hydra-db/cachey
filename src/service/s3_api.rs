@@ -75,6 +75,7 @@ async fn internal_error(err: s3s::HttpError) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+#[derive(Clone)]
 pub(super) struct S3Api {
     service: CacheyService,
     proxy: Arc<s3s_aws::Proxy>,
@@ -101,6 +102,23 @@ impl S3Api {
             uncertain: Arc::new(Uncertain::new(settle)),
             ..api
         }
+    }
+
+    pub(super) fn uncertain(&self) -> &Uncertain {
+        &self.uncertain
+    }
+
+    /// Handles `object` like a write S3 gave no clear answer to, for a client that wrote it
+    /// straight to S3 (see `direct_writes`): waits for its reads as a write does, then reads of it
+    /// skip the cache for the settle window and its cached copy is dropped.
+    pub(super) async fn forget(&self, bucket: ReplicaName, key: ObjectKey) {
+        let lock = self.locks.write(bucket.clone(), key.clone());
+        let _lock = tokio::time::timeout(WRITE_WAIT, lock)
+            .await
+            .inspect_err(|_| metrics::s3_event("write_stopped_waiting"))
+            .ok();
+        self.uncertain.mark((bucket.clone(), key.clone()));
+        self.service.generations.advance(bucket, key);
     }
 
     /// Runs a write of `objects` under their locks, in its own task, so a client hanging up
